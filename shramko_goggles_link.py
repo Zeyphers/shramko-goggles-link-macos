@@ -640,7 +640,7 @@ def main():
     stream_args = ['--source', 'desktop', '--keyframe-seconds', '1', '--headtrack', '--quiet']
     stream_args += [a for a in argv if a.startswith('--encoder') or a.startswith('--capture')
                     or a.startswith('--fps') or a.startswith('--frames')
-                    or a.split('=')[0] in ('--world', '--screen-size', '--curve', '--lens-fov', '--display')]
+                    or a.split('=')[0] in ('--world', '--screen-size', '--curve', '--lens-fov', '--predict-ms', '--display')]
     args = eyepiece_pc.parse_args(stream_args)
     state = {'n': 0}
 
@@ -761,5 +761,28 @@ def run():
     return code
 
 
+def run_with_menu():
+    """macOS: the menu bar icon needs the main thread, so the stream runs beside it."""
+    import threading
+    try:
+        import menubar
+    except ImportError as e:                # menu bar libraries not installed: stream without it
+        say('(No menu bar icon: %s. Install with: .venv/bin/pip install rumps pyobjc-framework-Quartz)' % e)
+        return run()
+    box = {'code': 0, 'done': False}
+
+    def work():
+        box['code'] = run()
+        box['done'] = True
+        menubar.stop()
+
+    threading.Thread(target=work, daemon=True).start()
+    menubar.run(str(HERE / 'packaging' / 'icon' / 'shramko-goggles-link.png'))
+    if not box['done']:                    # quit from the menu or Ctrl+C while streaming
+        say('\nStopped.')
+    return box['code']
+
+
 if __name__ == '__main__':
-    sys.exit(run())
+    streaming = not any(a in sys.argv for a in ('--selfcheck', '--version', '--restore-usb', '--bind-winusb'))
+    sys.exit(run_with_menu() if sys.platform == 'darwin' and streaming else run())

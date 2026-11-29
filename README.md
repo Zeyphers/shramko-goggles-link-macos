@@ -2,7 +2,7 @@
 
 <img src="packaging/icon/shramko-goggles-link.png" alt="Goggles with a screen in the visor and a USB cable" width="96" align="right">
 
-**Use your Mac's screen inside DJI Goggles 3 over the USB-C cable, with head tracking.** You need no HDMI input, capture card or DJI software. The picture can either fill your view or sit on a virtual screen that stays put in space as you turn your head.
+**Use your Mac's screen inside DJI Goggles 3 over the USB-C cable, with head tracking.** You need no HDMI input, capture card or DJI software. The picture can fill your view or sit on a virtual screen that stays put in space as you turn your head. A menu-bar icon switches modes, adjusts the screen and picks what to capture: a whole screen or one window.
 
 This is a macOS fork of [AndriiShramko/shramko-goggles-link](https://github.com/AndriiShramko/shramko-goggles-link), which is Windows-only. The Windows path still works here; see [docs/README-windows.md](docs/README-windows.md).
 
@@ -25,7 +25,7 @@ cd shramko-goggles-link-macos
 brew install python ffmpeg libusb
 brew install --cask android-platform-tools
 python3 -m venv .venv
-.venv/bin/pip install pyusb numpy opencv-python-headless
+.venv/bin/pip install pyusb numpy opencv-python-headless av rumps pyobjc-framework-Quartz
 .venv/bin/python shramko_goggles_link.py --selfcheck     # should end in "selfcheck: PASS"
 ```
 
@@ -34,43 +34,74 @@ python3 -m venv .venv
 1. **Plug in the cable first, then switch the goggles on.** To switch them on, press the power button once, then press and hold it for 2 seconds. Goggles that were switched on before the cable went in keep their port in phone mode, and the Mac won't see them.
 2. Start the program:
    ```bash
-   .venv/bin/python shramko_goggles_link.py            # mirror: your screen fills the view
-   .venv/bin/python shramko_goggles_link.py --world    # virtual screen fixed in space
+   .venv/bin/python shramko_goggles_link.py            # uses your saved mode (mirror the first time)
+   .venv/bin/python shramko_goggles_link.py --world    # start in "fixed in space" mode
    ```
 3. The first time, macOS asks to let your terminal **record the screen**. Allow it in System Settings → Privacy & Security → Screen Recording, then run the command again.
-4. Wait for `READY`, then put the goggles on. To stop, press Ctrl+C or switch the goggles off.
+4. Wait for `READY`, then put the goggles on. To stop, use **Stop and quit** in the menu-bar icon, press Ctrl+C, or switch the goggles off.
 
 The first run takes about 30 seconds. The program turns on the goggles' service mode, installs the receiver and starts the stream. If the cable is pulled out, the program waits and picks up again by itself when the goggles come back.
 
-## Virtual screen (`--world`)
+You may see two `objc[...] Class AVF... is implemented in both` warnings at start. They're harmless: OpenCV and PyAV each bundle a part of ffmpeg this program doesn't use.
 
-The goggles report where your head points 100 times a second. Each frame of your desktop is redrawn on a flat or curved screen fixed in space, as seen from that direction. Turning your head moves your view across the screen instead of carrying the screen with you. The screen is placed straight ahead of wherever you were looking when the stream started.
+## Menu-bar icon
 
-Live keys work while the terminal window is in front. You can see the desktop in the goggles, so you can click into it with them on:
+While the program runs, a goggles icon sits in the menu bar:
 
-| Key | Effect |
-|---|---|
-| `r` | Put the screen straight ahead of you again |
-| `+` / `-` | Make the screen 5° wider or narrower |
-| `]` / `[` | More or less curve: 0 is flat, 1 wraps around you |
-| `.` / `,` | Adjust the lens field of view. Use this if the screen slides a little when you turn your head |
+- **Mirror / Fixed in space:** switch modes live
+- **Recenter:** put the screen straight ahead of you again
+- **Screen size, Curve, Head prediction, Lens field of view:** each has its own submenu, with the current value shown in its title
+- **Capture:** each whole screen (built-in and external) or any open window. A window is cut out of its screen, so it must be visible: whatever covers it shows too. The cut follows the window if you move or resize it, and it switches screens if you drag the window to another display.
+- **Open settings file:** opens the settings in TextEdit
+- **Stop and quit**
 
-Start-up options (keys don't save between runs, so use these for settings you want to keep):
+## Modes
 
-```bash
-.venv/bin/python shramko_goggles_link.py --world --screen-size=60 --curve=0.5 --lens-fov=44
+**Mirror** fills the goggles' view with the screen or window, with black bars where the shapes differ.
+
+**Fixed in space** puts a flat or curved virtual screen in front of you. The goggles report where your head points 100 times a second, and each frame is redrawn from that direction, so turning your head moves your view across the screen instead of carrying the screen with you. The screen is placed where you were looking when the mode started, or where you are looking when you choose Recenter.
+
+## Settings
+
+Every change from the menu or the keys is saved to `~/ShramkoGogglesLink/settings.json` and used next time. You can also edit that file while the program runs; changes apply within half a second:
+
+```json
+{
+  "mode": "world",
+  "size": 32.0,
+  "curve": 0.0,
+  "fov": 44.0,
+  "predict_ms": 25.0,
+  "display": 0
+}
 ```
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--screen-size` | 32 | Screen width in degrees. At 32° the whole screen fits in view; go larger and look around |
-| `--curve` | 0 | 0 is flat, 1 is a cylinder centred on you |
-| `--lens-fov` | 44 | The goggles' diagonal field of view, from DJI's spec |
+| Setting | Key | Range | Meaning |
+|---|---|---|---|
+| `mode` | `m` | `mirror` / `world` | Fills the view, or fixed in space |
+| `size` | `+` / `-` | 10–120 | Virtual screen width in degrees. At 32° the whole screen fits in the 44° view; go bigger and look around |
+| `curve` | `]` / `[` | 0–1 | 0 is flat, 1 is a cylinder centred on you |
+| `predict_ms` | `p` / `o` | 0–100 | How far ahead to predict your head motion. Raise it if the screen trails your head when you turn; lower it if the screen overshoots and wobbles when you stop |
+| `fov` | `.` / `,` | 10–120 | Lens field of view. 44 is DJI's spec; adjust it only if the screen slides slightly as you turn |
+| `display` | | 0, 1, … | Which screen to capture (also in the Capture menu) |
+| | `r` | | Recenter |
+
+The keys work while the program's terminal window is in front. Command-line options (`--world`, `--screen-size=60`, `--curve=0.5`, `--predict-ms=30`, `--lens-fov=44`, `--display=1`) override the file for that run and are saved too.
+
+## Latency
+
+The Mac version keeps the delay between a head turn and the picture moving short:
+- **Encoding in-process:** each frame is encoded inside the program and sent the moment it's ready, so frames no longer wait in an ffmpeg pipe.
+- **Newest pose:** each frame is drawn from the head pose received just before it.
+- **Prediction:** the pose is pushed ahead along your head's current motion (`predict_ms`), which hides most of the remaining delay.
+
+It runs at **60 fps**. Sending 100 fps from the processor encoder made the goggles' receiver drop to about 2 fps, so 60 is the default. `--fps=90` is there to try.
+
+**Goggles 3 optics** (DJI spec): one 1920×1080 micro-OLED per eye, 44° field of view, panel up to 100 Hz (it follows the incoming frame rate). The geometry assumes a distortion-free 44° lens, and the goggles show the same picture to both eyes.
 
 **Limits**
-- **Lag when turning:** the screen trails your head slightly, then catches up. Each frame has to be warped, encoded, sent over USB and decoded after you move. The goggles' decoder sends frames straight to the display, so they can't correct the lag on their own.
-- **Same picture in both eyes:** this is a flat 2D screen, not 3D. Head tracking covers rotation only, so leaning in doesn't move you closer.
-- **CPU cost:** the warp takes about 7 ms per frame on an M1 Max.
+- **2D only:** this is a flat screen, not 3D. Head tracking covers rotation only, so leaning in doesn't move you closer.
+- **CPU cost:** drawing and encoding take about 10 ms per frame on an M1 Max.
 
 ## Head tracking in games
 
@@ -80,8 +111,7 @@ The goggles' yaw, pitch and roll are sent to UDP port 4242 in the format of open
 
 | Option | What it does |
 |---|---|
-| `--display=1` | Use the second monitor (counting from 0) |
-| `--fps=60` | Frame rate. x264 defaults to 60 |
+| `--fps=60` | Frame rate |
 | `--selfcheck` | Check ffmpeg, adb and the receiver files, then exit |
 
 Logs are written to `~/ShramkoGogglesLink/logs/`, one file per run, and the last 20 are kept.
@@ -109,15 +139,16 @@ Logs are written to `~/ShramkoGogglesLink/logs/`, one file per run, and the last
 | Reaching the goggles over USB | DJI's libusb0 or WinUSB, with driver binding | libusb-1.0, no driver needed |
 | Screen capture | `ddagrab` / `gdigrab` | AVFoundation (`Capture screen N`) |
 | Encoder | NVENC, AMF, QSV or x264 | x264 only |
-| Virtual screen | — | `eyepiece-pc/world_screen.py` (numpy + OpenCV remap) |
+| Picture pipeline | ffmpeg capture + encode in one process | ffmpeg capture → `eyepiece-pc/world_screen.py` (numpy + OpenCV remap, PyAV x264 in-process) |
+| Menu bar | — | `eyepiece-pc/menubar.py` (rumps) |
 
-Apple's hardware encoder (VideoToolbox) can't be used. It numbers frames past 15, and the goggles' decoder rejects that. The fork's code changes are in `eyepiece-pc/eyepiece_pc.py`, `eyepiece-pc/world_screen.py`, `orchestrator/goggles_usb.py` and `shramko_goggles_link.py`.
+Apple's hardware encoder (VideoToolbox) can't be used. It numbers frames past 15, and the goggles' decoder rejects that. The fork's code changes are in `eyepiece-pc/eyepiece_pc.py`, `eyepiece-pc/world_screen.py`, `eyepiece-pc/menubar.py`, `orchestrator/goggles_usb.py` and `shramko_goggles_link.py`.
 
 Checks:
 
 ```bash
 .venv/bin/python orchestrator/duml.py                                       # USB command self-test
-.venv/bin/python eyepiece-pc/world_screen.py                                # virtual screen geometry
+.venv/bin/python eyepiece-pc/world_screen.py                                # geometry, prediction, crop
 .venv/bin/python eyepiece-pc/selftest.py --source desktop --frames 300 --fps 60 [--world]   # sender loopback, no goggles
 ```
 
