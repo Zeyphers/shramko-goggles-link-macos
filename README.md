@@ -6,6 +6,16 @@
 
 # Shramko Goggles Link
 
+> **macOS fork.** This fork adds macOS support (Apple Silicon tested): screen capture through AVFoundation, x264 encoding (VideoToolbox is skipped because the goggles' decoder rejects its `frame_num` range), and USB through libusb, so no driver setup is needed. The sender passes `selftest.py` on the desktop. **It has not been tried on live goggles from a Mac yet.**
+>
+> ```bash
+> brew install python ffmpeg libusb && brew install --cask android-platform-tools
+> python3 -m venv .venv && .venv/bin/pip install pyusb
+> .venv/bin/python shramko_goggles_link.py --selfcheck
+> .venv/bin/python shramko_goggles_link.py
+> ```
+> The first run asks for **Screen Recording** permission for your terminal (System Settings → Privacy & Security). Second monitor: `--display 1`.
+
 <img src="packaging/icon/shramko-goggles-link.png" alt="Shramko Goggles Link icon: goggles with a PC screen in the visor and a USB cable" width="96" align="right">
 
 **Mirror your PC screen into DJI Goggles 3 over the USB cable — fly any FPV simulator in your goggles, with head tracking. Free and open source.** No HDMI input, no capture card: one launcher turns your monitor into a USB display for the goggles and streams it at 1080p, ~100 fps.

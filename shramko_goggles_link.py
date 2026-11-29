@@ -379,8 +379,55 @@ class AbsentWait:
             log_only('wait hint failed: %r' % e)
 
 
+def _reach_service_mode_posix(adb):
+    """macOS / Linux: libusb needs no driver setup, so it is just wait -> handshake -> enable."""
+    import goggles_usb
+    said = set()
+
+    def once(key, text):
+        if key not in said:
+            said.add(key)
+            say(text)
+
+    while True:
+        if adb.find_goggles():
+            return
+        try:
+            g = goggles_usb.Goggles.open()
+        except goggles_usb.NotConnected:
+            once('absent', 'Waiting for the goggles on USB. Switch them on with the USB-C cable already plugged in:\n'
+                           '  %s.' % POWER_ON)
+            time.sleep(1.0)
+            continue
+        if g.adb_mode:
+            once('adb', 'Service mode is on. Waiting for adb to see the goggles...')
+            time.sleep(1.0)
+            continue
+        try:
+            info = g.detect()
+        except goggles_usb.UsbBusy as e:
+            once('busy', 'Another program is using the goggles over USB (%s). Close DJI Assistant 2 - '
+                         'this window continues by itself.' % e)
+            time.sleep(2.0)
+            continue
+        if not info.get('handshake_ok'):
+            once('silent', 'The goggles are on USB but not answering. If they are only charging, switch them on:\n'
+                           '  %s.' % POWER_ON)
+            time.sleep(2.0)
+            continue
+        model = info.get('model') or ('DJI goggles (%s)' % info.get('device_id'))
+        say('%s, firmware %s - turning on service mode (temporary, until the goggles are switched off)...'
+            % (model, info.get('firmware')))
+        if not g.enable(log=lambda s: log_only('    ' + s)):
+            raise Fatal('The goggles refused the service-mode command (firmware %s).\n'
+                        '  Tell us the firmware version: %s' % (info.get('firmware'), ISSUES))
+        time.sleep(2.0)
+
+
 def reach_service_mode(adb, first=True):
     """Bring the goggles into service (ADB) mode whatever state the PC and goggles are in."""
+    if os.name != 'nt':
+        return _reach_service_mode_posix(adb)
     import goggles_usb
     import winpnp
     wait = None
@@ -543,7 +590,7 @@ def reach_service_mode(adb, first=True):
 
 def environment_report():
     lines = ['Shramko Goggles Link %s%s' % (__version__, ' (single file)' if getattr(sys, 'frozen', False) else ''),
-             'Windows: %s' % platform.platform(),
+             'OS: %s' % platform.platform(),
              'Processor: %s (%s logical cores)' % (platform.processor(), os.cpu_count())]
     if os.name == 'nt':
         try:

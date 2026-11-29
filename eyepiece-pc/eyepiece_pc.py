@@ -37,9 +37,10 @@ from annexb import AccessUnitSplitter, is_idr  # noqa: E402
 from _paths import bundled_exe  # noqa: E402
 
 WIDTH, HEIGHT = 1920, 1080
-ENCODERS = ['h264_nvenc', 'h264_amf', 'h264_qsv', 'libx264']
+# macOS: x264 only - VideoToolbox lets frame_num run past 15, which the goggles' decoder rejects.
+ENCODERS = ['libx264'] if sys.platform == 'darwin' else ['h264_nvenc', 'h264_amf', 'h264_qsv', 'libx264']
 ENCODER_NAMES = {'h264_nvenc': 'NVIDIA', 'h264_amf': 'AMD', 'h264_qsv': 'Intel', 'libx264': 'processor (x264)'}
-CAPTURES = ['ddagrab', 'gdigrab']
+CAPTURES = ['avfoundation'] if sys.platform == 'darwin' else ['ddagrab', 'gdigrab']
 SOFTWARE_FPS = 60          # x264 on the processor: 60 frames per second is what most PCs keep up with
 FFMPEG_CANDIDATES = [
     bundled_exe('ffmpeg.exe'),        # frozen build: ffmpeg.exe next to the app; None in dev
@@ -108,6 +109,10 @@ def encoder_command(ffmpeg, source, fps, mbit, display, keyframe_s, frames=0,
     if source == 'test':
         cmd += ['-re', '-f', 'lavfi', '-i', 'testsrc2=size=%dx%d:rate=%d' % (WIDTH, HEIGHT, fps),
                 '-vf', 'format=nv12']
+    elif capture == 'avfoundation':
+        # by name: the screen's index shifts with the number of cameras attached
+        cmd += ['-f', 'avfoundation', '-capture_cursor', '1', '-framerate', str(fps), '-pixel_format', 'nv12',
+                '-i', 'Capture screen %d:none' % display, '-vf', fit]
     elif capture == 'gdigrab':
         cmd += ['-f', 'gdigrab', '-framerate', str(fps), '-draw_mouse', '1', '-i', 'desktop', '-vf', fit]
     else:
@@ -340,7 +345,7 @@ def parse_args(argv=None):
     p.add_argument('--host', default='127.0.0.1')
     p.add_argument('--port', type=int, default=ep.EP_PORT)
     p.add_argument('--source', choices=('desktop', 'test'), default='desktop')
-    p.add_argument('--display', type=int, default=0, help='monitor index for ddagrab')
+    p.add_argument('--display', type=int, default=0, help='monitor index (ddagrab / macOS Capture screen N)')
     p.add_argument('--fps', type=int, default=0, choices=(0, 60, 75, 90, 100, 120),
                    help='0 = automatic (100 on a graphics card encoder, 60 on the processor)')
     p.add_argument('--mbit', type=int, default=40)
