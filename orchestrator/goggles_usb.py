@@ -170,7 +170,8 @@ class Libusb0Link:
         try:
             return bytes(self.dev.read(self.ep_in, length, timeout=timeout_ms))
         except usb.core.USBError as e:
-            if e.errno == 110 or 'timeout' in str(e).lower() or getattr(e, 'backend_error_code', None) == -116:
+            if (isinstance(e, usb.core.USBTimeoutError) or e.errno == 110 or 'timeout' in str(e).lower()
+                    or getattr(e, 'backend_error_code', None) == -116):
                 return b''
             raise UsbGone(str(e).strip())
 

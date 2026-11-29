@@ -6,7 +6,7 @@
 
 # Shramko Goggles Link
 
-> **macOS fork.** This fork adds macOS support (Apple Silicon tested): screen capture through AVFoundation, x264 encoding (VideoToolbox is skipped because the goggles' decoder rejects its `frame_num` range), and USB through libusb, so no driver setup is needed. The sender passes `selftest.py` on the desktop. **It has not been tried on live goggles from a Mac yet.**
+> **macOS fork.** This fork adds macOS support (Apple Silicon tested): screen capture through AVFoundation, x264 encoding (VideoToolbox is skipped because the goggles' decoder rejects its `frame_num` range), and USB through libusb, so no driver setup is needed. **Verified live 2026-11-29: MacBook Pro (Apple Silicon, macOS 15.7) → DJI Goggles 3 fw 01.00.1400, 1080p 60 fps, head tracking.**
 >
 > ```bash
 > brew install python ffmpeg libusb && brew install --cask android-platform-tools
