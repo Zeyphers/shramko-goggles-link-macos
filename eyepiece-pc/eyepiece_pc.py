@@ -109,6 +109,9 @@ def encoder_command(ffmpeg, source, fps, mbit, display, keyframe_s, frames=0,
     if source == 'test':
         cmd += ['-re', '-f', 'lavfi', '-i', 'testsrc2=size=%dx%d:rate=%d' % (WIDTH, HEIGHT, fps),
                 '-vf', 'format=nv12']
+    elif capture == 'raw':          # already-drawn 1080p yuv420p frames on stdin (the virtual screen)
+        cmd += ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', '%dx%d' % (WIDTH, HEIGHT), '-framerate', str(fps),
+                '-i', 'pipe:0']
     elif capture == 'avfoundation':
         # by name: the screen's index shifts with the number of cameras attached
         cmd += ['-f', 'avfoundation', '-capture_cursor', '1', '-framerate', str(fps), '-pixel_format', 'nv12',
@@ -125,6 +128,31 @@ def encoder_command(ffmpeg, source, fps, mbit, display, keyframe_s, frames=0,
     if out == 'null':
         return cmd + ['-f', 'null', '-']
     return cmd + ['-f', 'h264', out]
+
+
+def world_capture_command(ffmpeg, display, fps, tex_w, tex_h):
+    """macOS desktop as raw yuv420p frames at the virtual screen's texture size."""
+    return [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-f', 'avfoundation', '-capture_cursor', '1',
+            '-framerate', str(fps), '-pixel_format', 'nv12', '-i', 'Capture screen %d:none' % display,
+            '-vf', 'scale=%d:%d:flags=bilinear,format=yuv420p' % (tex_w, tex_h), '-r', str(fps), '-fps_mode', 'cfr',
+            '-f', 'rawvideo', 'pipe:1']
+
+
+def _warp_loop(cap, enc, screen, stats, stop):
+    """Captured desktop frames -> re-drawn from the latest head pose -> encoder."""
+    try:
+        while not stop.is_set():
+            frame = cap.stdout.read(screen.tex_bytes)
+            if len(frame) < screen.tex_bytes:
+                break
+            enc.stdin.write(screen.warp(frame, stats['pose']))
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            enc.stdin.close()
+        except OSError:
+            pass
 
 
 def probe(ffmpeg, source, capture, encoder, fps, display):
@@ -213,8 +241,9 @@ def session(args, ffmpeg, capture, encoder, fps):
     Returns a dict: reason ('lost' = goggles gone, 'ended' = ffmpeg stopped, 'blind' = the
     goggles never displayed a frame), shown, sent, seconds, err.
     """
+    screen = getattr(args, 'screen', None)
     cmd = encoder_command(ffmpeg, args.source, fps, args.mbit, args.display, args.keyframe_seconds,
-                          frames=args.frames, encoder=encoder, capture=capture)
+                          frames=args.frames, encoder=encoder, capture='raw' if screen else capture)
     try:
         sock = socket.create_connection((args.host, args.port), timeout=10)
     except OSError as e:
@@ -225,7 +254,7 @@ def session(args, ffmpeg, capture, encoder, fps):
                  goggles_log=[], lost=False)
     stop = threading.Event()
     result = dict(reason='ended', shown=0, sent=0, seconds=0.0, err='')
-    proc = None
+    proc = cap = None
     try:
         sock.sendall(ep.stream_msg(WIDTH, HEIGHT, fps))
         if args.headtrack:
@@ -234,8 +263,15 @@ def session(args, ffmpeg, capture, encoder, fps):
         t = threading.Thread(target=reader_loop, args=(sock, stats, opentrack, stop, args.on_goggles_log),
                              daemon=True)
         t.start()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-                                creationflags=NO_WINDOW)
+        if screen:
+            cap = subprocess.Popen(world_capture_command(ffmpeg, args.display, fps, screen.tex_w, screen.tex_h),
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    bufsize=0)
+            threading.Thread(target=_warp_loop, args=(cap, proc, screen, stats, stop), daemon=True).start()
+        else:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                                    creationflags=NO_WINDOW)
         splitter = AccessUnitSplitter()
         t0 = time.monotonic()
         last = t0
@@ -270,6 +306,8 @@ def session(args, ffmpeg, capture, encoder, fps):
         result['err'] = str(e)
     finally:
         result['seconds'] = time.monotonic() - (locals().get('t0') or time.monotonic())
+        if cap is not None:
+            cap.kill()
         if proc is not None:
             proc.kill()
             try:
@@ -292,6 +330,12 @@ def session(args, ffmpeg, capture, encoder, fps):
 def run(args, log=print):
     """Keep the picture in the goggles: pick a working pipeline, restart it when capture stops."""
     ffmpeg = find_ffmpeg(args.ffmpeg)
+    if getattr(args, 'world', False) and not getattr(args, 'screen', None):
+        import world_screen
+        tex = world_screen.texture_size(*world_screen.screen_size(ffmpeg, args.display))
+        args.screen = world_screen.WorldScreen(*tex, WIDTH, HEIGHT, args.screen_size, args.curve, args.lens_fov)
+        log('Virtual screen fixed in space: %s.' % args.screen.describe())
+        world_screen.start_keys(args.screen, log=log)
     log('Choosing how to grab and encode the screen on this PC...')
     pipelines = working_pipelines(ffmpeg, args.source, args.display, args.encoder, args.capture, log=log)
     total = dict(sent=0, shown=0, sessions=0)
@@ -359,6 +403,11 @@ def parse_args(argv=None):
                    help='force one screen grabber')
     p.add_argument('--blind-seconds', type=float, default=10.0,
                    help='give up on an encoder when the goggles show nothing for this long')
+    p.add_argument('--world', action='store_true',
+                   help='macOS: a virtual screen that stays put in space as you turn your head')
+    p.add_argument('--screen-size', type=float, default=32.0, help='virtual screen width, degrees')
+    p.add_argument('--curve', type=float, default=0.0, help='virtual screen curve: 0 flat .. 1 wraps around you')
+    p.add_argument('--lens-fov', type=float, default=44.0, help="goggles' diagonal field of view, degrees")
     p.add_argument('--ffmpeg')
     p.add_argument('--quiet', action='store_true')
     args = p.parse_args(argv)

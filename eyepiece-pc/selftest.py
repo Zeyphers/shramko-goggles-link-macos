@@ -89,6 +89,7 @@ def main():
     p.add_argument('--source', default='test', choices=('test', 'desktop'))
     p.add_argument('--frames', type=int, default=300)
     p.add_argument('--fps', type=int, default=100)
+    p.add_argument('--world', action='store_true', help='through the macOS virtual screen (needs --source desktop)')
     a = p.parse_args()
     out = HERE.parent / 'work' / 'selftest.h264'
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +97,7 @@ def main():
     rx.start()
     stats = eyepiece_pc.run(eyepiece_pc.parse_args([
         '--port', str(rx.port), '--source', a.source, '--fps', str(a.fps), '--frames', str(a.frames),
-        '--opentrack-port', '0', '--quiet']))
+        '--opentrack-port', '0', '--quiet'] + (['--world'] if a.world else [])))
     rx.join(timeout=10)
     r = rx.result
     pr = probe(eyepiece_pc.find_ffmpeg(), out)

@@ -639,7 +639,8 @@ def main():
     adb = deploy.Adb(deploy.find_adb())
     stream_args = ['--source', 'desktop', '--keyframe-seconds', '1', '--headtrack', '--quiet']
     stream_args += [a for a in argv if a.startswith('--encoder') or a.startswith('--capture')
-                    or a.startswith('--fps') or a.startswith('--frames')]
+                    or a.startswith('--fps') or a.startswith('--frames')
+                    or a.split('=')[0] in ('--world', '--screen-size', '--curve', '--lens-fov', '--display')]
     args = eyepiece_pc.parse_args(stream_args)
     state = {'n': 0}
 
