@@ -32,6 +32,7 @@ GRID_W, GRID_H = 240, 135          # the map is computed on this grid, then smoo
 BLACK_Y, BLACK_C = 16, 128         # black in limited-range YUV
 SIGN_YAW, SIGN_PITCH, SIGN_ROLL = 1.0, 1.0, 1.0   # flip one if the screen moves the wrong way
 CAPTURE_FPS = 60                   # desktop content rate; head motion is redrawn at the output rate
+LOST_RECENTER_S = 3.0              # screen wholly out of view this long (goggles were off your head): bring it back
 SETTINGS = Path.home() / 'ShramkoGogglesLink' / 'settings.json'
 DEFAULTS = dict(mode='mirror', size=32.0, curve=0.0, fov=44.0, predict_ms=25.0, display=0)
 
@@ -111,6 +112,7 @@ class WorldScreen:
         self.crop = None                 # that window's (x, y, w, h) in texture pixels, kept fresh by track()
         self.center = None               # head rotation the screen is placed in front of
         self._recenter = True            # the first real pose becomes the centre
+        self._lost_since = None
         self._saved = None
         gx, gy = np.meshgrid(np.linspace(0, out_w - 1, GRID_W), np.linspace(0, out_h - 1, GRID_H))
         self._px = np.stack([gx.ravel(), gy.ravel()])
@@ -210,19 +212,30 @@ class WorldScreen:
         dx, dy, dz = (center.T @ head) @ (cam / np.linalg.norm(cam, axis=0))
         width = 2 * math.tan(math.radians(self.size) / 2)
         height = width * ch / cw
+        far_x, far_y = np.where(dx >= 0, 1e3, -1e3), np.where(dy >= 0, 1e3, -1e3)
         if self.curve < 1e-3:
-            t = 1.0 / np.maximum(dz, 0.05)      # behind you lands far off-screen, keeps the map smooth
+            t = 1.0 / np.maximum(dz, 0.05)
             s, v = t * dx, t * dy
+            # behind you: far off-screen with the same signs, so the upscaled map never crosses the screen
+            s, v = np.where(dz < 0.05, far_x, s), np.where(dz < 0.05, far_y, v)
         else:
             rad = 1.0 / self.curve              # cylinder through the screen centre, axis behind it
             c = 1.0 - rad
             a = dx * dx + dz * dz
             b = c * dz
             t = (b + np.sqrt(b * b - a * (c * c - rad * rad))) / np.maximum(a, 1e-9)
-            s = rad * np.arctan2(t * dx, t * dz - c)
-            v = t * dy
+            theta = np.arctan2(t * dx, t * dz - c)
+            s = rad * theta
+            v = np.where(np.abs(theta) > 2.5, far_y, t * dy)    # back half of the cylinder: off-screen
         u = (s / width + 0.5) * cw - 0.5
         w = (0.5 - v / height) * ch - 0.5
+        if pose and not ((u > -0.5) & (u < cw - 0.5) & (w > -0.5) & (w < ch - 0.5)).any():
+            now = time.monotonic()
+            self._lost_since = self._lost_since or now
+            if now - self._lost_since > LOST_RECENTER_S:
+                self._recenter, self._lost_since = True, None
+        else:
+            self._lost_since = None
         return u.reshape(GRID_H, GRID_W).astype(np.float32), w.reshape(GRID_H, GRID_W).astype(np.float32)
 
     def warp(self, frame, tex_w, tex_h, poses=()):
@@ -411,6 +424,13 @@ if __name__ == '__main__':
     poses = [dict(t_dev_us=i * 10000, yaw=170 + i * 2.0, pitch=0, roll=0) for i in range(6)]   # 200 deg/s, crosses 180
     p = ws.predicted(poses)
     assert abs(_wrap(p['yaw'] - (180 + 4.0))) < 0.01, p
+    ws.predict_ms, ws.curve = 0, 0.0
+    ws.center = _rot(180, 0, 0)                          # screen behind you
+    ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
+    ws._lost_since -= LOST_RECENTER_S + 1                # ... for longer than the limit
+    ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
+    u2, _ = ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
+    assert abs(u2[GRID_H // 2, GRID_W // 2 - 1:GRID_W // 2 + 1].mean() - 959.5) < 1, 'lost screen comes back'
     ws.mode = 'mirror'
     mu, mv = ws._grid(None, 2560, 1656)                  # taller than 16:9: bars left and right
     assert mu[0, 0] < 0 and mu[-1, -1] > 2559 and abs(mv[0, 0] + 0.5) < 1 and abs(mv[-1, -1] - 1655.5) < 1

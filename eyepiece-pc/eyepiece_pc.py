@@ -279,6 +279,8 @@ def session(args, ffmpeg, capture, encoder, fps):
                 line = ("send %5.1f fps avg | %5.1f Mbit/s | keys %d | shown %d dropped %d decode %dus"
                         % (stats['sent'] / max(now - t0, 1e-6), stats['bytes'] * 8 / dt / 1e6, stats['keys'],
                            stats['shown'], stats['dropped'], stats['decode_us']))
+                if stats['pose']:
+                    line += ' | head %+.0f %+.0f %+.0f' % tuple(stats['pose'][k] for k in ('yaw', 'pitch', 'roll'))
                 args.on_stats(line)
                 stats['bytes'] = 0
                 last = now

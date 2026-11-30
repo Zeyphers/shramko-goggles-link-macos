@@ -59,7 +59,7 @@ While the program runs, a goggles icon sits in the menu bar:
 
 **Mirror** fills the goggles' view with the screen or window, with black bars where the shapes differ.
 
-**Fixed in space** puts a flat or curved virtual screen in front of you. The goggles report where your head points 100 times a second, and each frame is redrawn from that direction, so turning your head moves your view across the screen instead of carrying the screen with you. The screen is placed where you were looking when the mode started, or where you are looking when you choose Recenter.
+**Fixed in space** puts a flat or curved virtual screen in front of you. The goggles report where your head points 100 times a second, and each frame is redrawn from that direction, so turning your head moves your view across the screen instead of carrying the screen with you. The screen is placed where you were looking when the mode started, or where you are looking when you choose Recenter. If the screen is completely out of view for 3 seconds (for example, the program started while the goggles were on the desk), it comes back in front of you by itself.
 
 ## Settings
 
@@ -120,6 +120,7 @@ Logs are written to `~/ShramkoGogglesLink/logs/`, one file per run, and the last
 
 | What you see | Do this |
 |---|---|
+| Black picture in "Fixed in space" | The screen is where the goggles pointed at start. Look around, choose Recenter (`r`), or wait 3 seconds and it recenters itself. |
 | Stuck on "Waiting for the goggles" | Unplug the cable. Switch the goggles off, plug the cable in, then switch them on. Use a port on the Mac itself, not a hub. |
 | "on USB but not answering" | The goggles are probably off and only charging. Switch them on. |
 | Black picture, or an error about screen capture | Grant Screen Recording to your terminal app, then restart the terminal. |
