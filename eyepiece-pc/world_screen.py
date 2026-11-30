@@ -34,7 +34,12 @@ SIGN_YAW, SIGN_PITCH, SIGN_ROLL = 1.0, 1.0, 1.0   # flip one if the screen moves
 CAPTURE_FPS = 60                   # desktop content rate; head motion is redrawn at the output rate
 LOST_RECENTER_S = 3.0              # screen wholly out of view this long (goggles were off your head): bring it back
 SETTINGS = Path.home() / 'ShramkoGogglesLink' / 'settings.json'
-DEFAULTS = dict(mode='mirror', size=32.0, curve=0.0, fov=44.0, predict_ms=25.0, display=0)
+DEFAULTS = dict(mode='world', size=52.0, curve=0.1, x=0.0, y=0.0, z=1.0, predict_ms=25.0, fov=44.0, display=0)
+# name: (label, low, high, step, unit) - shared by the menu sliders, the keys and the settings file
+RANGES = dict(size=('Screen size', 10, 120, 1, '\u00b0'), curve=('Curve', 0, 1, 0.05, ''),
+              x=('Left / right', -2, 2, 0.01, ''), y=('Down / up', -1.5, 1.5, 0.01, ''),
+              z=('Distance', 0.3, 3, 0.01, ''), predict_ms=('Head prediction', 0, 100, 1, ' ms'),
+              fov=('Lens field of view', 30, 60, 0.5, '\u00b0'))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -106,8 +111,9 @@ class WorldScreen:
     def __init__(self, out_w=1920, out_h=1080, **settings):
         self.out_w, self.out_h = out_w, out_h
         s = dict(DEFAULTS, **settings)
-        self.mode, self.size, self.curve = s['mode'], float(s['size']), float(s['curve'])
-        self.fov, self.predict_ms, self.display = float(s['fov']), float(s['predict_ms']), int(s['display'])
+        self.mode, self.display = s['mode'], int(s['display'])
+        for name in RANGES:
+            setattr(self, name, float(s[name]))
         self.window = None               # CGWindow number to show instead of the whole screen
         self.crop = None                 # that window's (x, y, w, h) in texture pixels, kept fresh by track()
         self.center = None               # head rotation the screen is placed in front of
@@ -119,8 +125,21 @@ class WorldScreen:
 
     # ---- settings -------------------------------------------------------
     def settings(self):
-        return dict(mode=self.mode, size=self.size, curve=self.curve, fov=self.fov, predict_ms=self.predict_ms,
-                    display=self.display)
+        return dict({n: getattr(self, n) for n in RANGES}, mode=self.mode, display=self.display)
+
+    def set(self, name, value, save=True):
+        """Set one RANGES value, clamped to its range and step."""
+        _label, lo, hi, step, _unit = RANGES[name]
+        setattr(self, name, round(round(min(max(float(value), lo), hi) / step) * step, 4))
+        if save:
+            self.save()
+
+    def reset(self):
+        for name in RANGES:
+            self.set(name, DEFAULTS[name], save=False)
+        self.mode = DEFAULTS['mode']
+        self.recenter()
+        self.save()
 
     def save(self):
         try:
@@ -139,10 +158,8 @@ class WorldScreen:
             self._saved = m
             s = dict(DEFAULTS, **json.loads(SETTINGS.read_text()))
             self.mode = s['mode'] if s['mode'] in ('mirror', 'world') else 'mirror'
-            self.size = min(max(float(s['size']), 10), 120)
-            self.curve = min(max(float(s['curve']), 0), 1)
-            self.fov = min(max(float(s['fov']), 10), 120)
-            self.predict_ms = min(max(float(s['predict_ms']), 0), 100)
+            for name in RANGES:
+                self.set(name, s[name], save=False)
             self.display = int(s['display']) if 0 <= int(s['display']) < len(displays()) else 0
             return True
         except (OSError, ValueError, KeyError, TypeError):
@@ -155,8 +172,8 @@ class WorldScreen:
         src = 'window' if self.window else 'screen %d' % self.display
         if self.mode == 'mirror':
             return 'mirror, %s' % src
-        return 'fixed in space, %s: %d deg wide, curve %.1f, prediction %d ms, lens fov %.0f deg' % (
-            src, self.size, self.curve, self.predict_ms, self.fov)
+        return 'fixed in space, %s: %d deg wide, curve %.2f, at x %+.2f y %+.2f z %.2f, prediction %d ms' % (
+            src, self.size, self.curve, self.x, self.y, self.z, self.predict_ms)
 
     # ---- window tracking ------------------------------------------------
     def track(self):
@@ -210,23 +227,26 @@ class WorldScreen:
         cam = np.stack([(self._px[0] - (self.out_w - 1) / 2) / f, -(self._px[1] - (self.out_h - 1) / 2) / f,
                         np.ones(self._px.shape[1])])
         dx, dy, dz = (center.T @ head) @ (cam / np.linalg.norm(cam, axis=0))
-        width = 2 * math.tan(math.radians(self.size) / 2)
+        width = 2 * math.tan(math.radians(self.size) / 2)    # size = its angular width at distance 1
         height = width * ch / cw
+        sx, sy, sz = self.x, self.y, self.z
         far_x, far_y = np.where(dx >= 0, 1e3, -1e3), np.where(dy >= 0, 1e3, -1e3)
-        if self.curve < 1e-3:
-            t = 1.0 / np.maximum(dz, 0.05)
-            s, v = t * dx, t * dy
+        if self.curve < 1e-3:                   # flat, in the plane z = sz
+            t = sz / np.maximum(dz, 0.05)
+            s, v = t * dx - sx, t * dy - sy
             # behind you: far off-screen with the same signs, so the upscaled map never crosses the screen
             s, v = np.where(dz < 0.05, far_x, s), np.where(dz < 0.05, far_y, v)
-        else:
-            rad = 1.0 / self.curve              # cylinder through the screen centre, axis behind it
-            c = 1.0 - rad
+        else:                                   # cylinder through the screen centre, vertical axis behind it
+            rad = sz / self.curve
+            ax, az = sx, sz - rad
             a = dx * dx + dz * dz
-            b = c * dz
-            t = (b + np.sqrt(b * b - a * (c * c - rad * rad))) / np.maximum(a, 1e-9)
-            theta = np.arctan2(t * dx, t * dz - c)
+            b = dx * ax + dz * az
+            disc = b * b - a * (ax * ax + az * az - rad * rad)
+            t = (b + np.sqrt(np.maximum(disc, 0))) / np.maximum(a, 1e-9)
+            theta = np.arctan2(t * dx - ax, t * dz - az)
             s = rad * theta
-            v = np.where(np.abs(theta) > 2.5, far_y, t * dy)    # back half of the cylinder: off-screen
+            # back half of the cylinder, or a ray that misses it: off-screen
+            v = np.where((np.abs(theta) > 2.5) | (disc < 0), far_y, t * dy - sy)
         u = (s / width + 0.5) * cw - 0.5
         w = (0.5 - v / height) * ch - 0.5
         if pose and not ((u > -0.5) & (u < cw - 0.5) & (w > -0.5) & (w < ch - 0.5)).any():
@@ -373,15 +393,14 @@ def adjust(screen, key):
     if key == 'r':
         screen.recenter()
         return True
-    steps = {'+': ('size', 5, 10, 120), '=': ('size', 5, 10, 120), '-': ('size', -5, 10, 120),
-             ']': ('curve', 0.1, 0, 1), '[': ('curve', -0.1, 0, 1), 'p': ('predict_ms', 5, 0, 100),
-             'o': ('predict_ms', -5, 0, 100), '.': ('fov', 1, 10, 120), ',': ('fov', -1, 10, 120)}
+    steps = {'+': ('size', 5), '=': ('size', 5), '-': ('size', -5), ']': ('curve', 0.1), '[': ('curve', -0.1),
+             'p': ('predict_ms', 5), 'o': ('predict_ms', -5), '.': ('fov', 1), ',': ('fov', -1)}
     if key == 'm':
         screen.mode = 'world' if screen.mode == 'mirror' else 'mirror'
         screen.recenter()
     elif key in steps:
-        name, d, lo, hi = steps[key]
-        setattr(screen, name, round(min(max(getattr(screen, name) + d, lo), hi), 1))
+        name, d = steps[key]
+        screen.set(name, getattr(screen, name) + d, save=False)
     else:
         return False
     screen.save()
@@ -415,7 +434,7 @@ def start_keys(screen, log=print):
 if __name__ == '__main__':
     # self-check of the geometry and the prediction, no hardware needed
     hfov = 2 * math.degrees(math.atan(math.tan(math.radians(22)) * 1920 / math.hypot(1920, 1080)))
-    ws = WorldScreen(mode='world', size=hfov, predict_ms=0)
+    ws = WorldScreen(mode='world', size=hfov, predict_ms=0, curve=0.0)
     u, w = ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
     assert abs(u[0, 0]) < 1 and abs(u[-1, -1] - 1919) < 1 and abs(w[0, 0]) < 1 and abs(w[-1, -1] - 1079) < 1
     yaw = ws._grid(dict(yaw=10, pitch=0, roll=0), 1920, 1080)[0]
@@ -434,6 +453,19 @@ if __name__ == '__main__':
     ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
     u2, _ = ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
     assert abs(u2[GRID_H // 2, GRID_W // 2 - 1:GRID_W // 2 + 1].mean() - 959.5) < 1, 'lost screen comes back'
+    ws.center, ws.curve = np.eye(3), 0.0
+    ws.x = math.tan(math.radians(10))                    # moved right by 10 deg worth at distance 1
+    u3, _ = ws._grid(dict(yaw=10, pitch=0, roll=0), 1920, 1080)
+    assert abs(u3[GRID_H // 2, GRID_W // 2 - 1:GRID_W // 2 + 1].mean() - 959.5) < 2, 'x: turn 10 deg to face it'
+    ws.x, ws.z = 0.0, 2.0                                # twice as far looks half as wide
+    u4, _ = ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
+    assert abs((u4[GRID_H // 2, -1] - u4[GRID_H // 2, 0]) / (u[GRID_H // 2, -1] - u[GRID_H // 2, 0]) - 2) < 0.05
+    ws.curve = 0.7                                       # curved and moved still centres where you look
+    ws.x, ws.z = 0.0, 1.0
+    u5, _ = ws._grid(dict(yaw=0, pitch=0, roll=0), 1920, 1080)
+    assert abs(u5[GRID_H // 2, GRID_W // 2 - 1:GRID_W // 2 + 1].mean() - 959.5) < 1
+    ws.set('size', 999, save=False)
+    assert ws.size == 120
     ws.mode = 'mirror'
     mu, mv = ws._grid(None, 2560, 1656)                  # taller than 16:9: bars left and right
     assert mu[0, 0] < 0 and mu[-1, -1] > 2559 and abs(mv[0, 0] + 0.5) < 1 and abs(mv[-1, -1] - 1655.5) < 1

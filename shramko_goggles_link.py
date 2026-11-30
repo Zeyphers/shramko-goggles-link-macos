@@ -640,7 +640,7 @@ def main():
     stream_args = ['--source', 'desktop', '--keyframe-seconds', '1', '--headtrack', '--quiet']
     stream_args += [a for a in argv if a.startswith('--encoder') or a.startswith('--capture')
                     or a.startswith('--fps') or a.startswith('--frames')
-                    or a.split('=')[0] in ('--world', '--screen-size', '--curve', '--lens-fov', '--predict-ms', '--display')]
+                    or a.split('=')[0] in ('--world', '--mirror', '--screen-size', '--curve', '--lens-fov', '--predict-ms', '--display')]
     args = eyepiece_pc.parse_args(stream_args)
     state = {'n': 0}
 
@@ -769,18 +769,18 @@ def run_with_menu():
     except ImportError as e:                # menu bar libraries not installed: stream without it
         say('(No menu bar icon: %s. Install with: .venv/bin/pip install rumps pyobjc-framework-Quartz)' % e)
         return run()
-    box = {'code': 0, 'done': False}
-
     def work():
-        box['code'] = run()
-        box['done'] = True
-        menubar.stop()
+        code = run()
+        # the stream ended by itself: clean up and exit with its code (AppKit's own quit always exits 0)
+        import atexit
+        atexit._run_exitfuncs()
+        os._exit(code)
 
     threading.Thread(target=work, daemon=True).start()
+    # returns only if AppKit's loop ends without quitting; the menu's Stop and Ctrl+C quit via AppKit,
+    # which runs the exit handlers first (menubar.run)
     menubar.run(str(HERE / 'packaging' / 'icon' / 'shramko-goggles-link.png'))
-    if not box['done']:                    # quit from the menu or Ctrl+C while streaming
-        say('\nStopped.')
-    return box['code']
+    return 0
 
 
 if __name__ == '__main__':

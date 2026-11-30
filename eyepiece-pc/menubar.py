@@ -16,12 +16,7 @@ from PyObjCTools import AppHelper
 import eyepiece_pc
 import world_screen as ws
 
-VALUES = [  # (label, attribute, unit, more key, less key, more text, less text)
-    ('Screen size', 'size', '°', '+', '-', 'Bigger', 'Smaller'),
-    ('Curve', 'curve', '', ']', '[', 'More curve', 'Less curve'),
-    ('Head prediction', 'predict_ms', ' ms', 'p', 'o', 'More', 'Less'),
-    ('Lens field of view', 'fov', '°', '.', ',', 'Wider', 'Narrower'),
-]
+GROUP_STARTS = ('x', 'predict_ms')        # a separator before these sliders
 
 
 def stop():
@@ -38,14 +33,18 @@ class Menu(rumps.App):
         self.values = {}
         items = [self.status, None, self.mirror, self.world,
                  rumps.MenuItem('Recenter', callback=lambda _: self._key('r')), None]
-        for label, attr, unit, more, less, more_t, less_t in VALUES:
-            sub = rumps.MenuItem(label)
-            sub.add(rumps.MenuItem(more_t, callback=lambda _, k=more: self._key(k)))
-            sub.add(rumps.MenuItem(less_t, callback=lambda _, k=less: self._key(k)))
-            self.values[attr] = (sub, label, unit)
-            items.append(sub)
+        for name, (label, lo, hi, _step, _unit) in ws.RANGES.items():
+            if name in GROUP_STARTS:
+                items.append(None)
+            title = rumps.MenuItem(label)          # no callback: a plain label above its slider
+            slider = rumps.SliderMenuItem(value=ws.DEFAULTS[name], min_value=lo, max_value=hi,
+                                          callback=lambda sender, n=name: self._slide(n, sender),
+                                          dimensions=(240, 22))
+            self.values[name] = (title, slider)
+            items += [title, slider]
         self.capture = rumps.MenuItem('Capture')
         items += [None, self.capture, None,
+                  rumps.MenuItem('Reset to defaults', callback=self._reset),
                   rumps.MenuItem('Open settings file', callback=self._open_settings),
                   rumps.MenuItem('Stop and quit', callback=lambda _: stop())]
         self.menu = items
@@ -62,6 +61,22 @@ class Menu(rumps.App):
         if self.screen():
             ws.adjust(self.screen(), k)
             self._refresh()
+
+    def _slide(self, name, slider):
+        s = self.screen()
+        if s:
+            s.set(name, slider.value)
+            self._label(name, s)
+
+    def _reset(self, _):
+        if self.screen():
+            self.screen().reset()
+            self._refresh()
+
+    def _label(self, name, s):
+        label, _lo, _hi, step, unit = ws.RANGES[name]
+        digits = 0 if step >= 1 else (1 if step >= 0.1 else 2)
+        self.values[name][0].title = '%s: %.*f%s' % (label, digits, getattr(s, name), unit)
 
     def _mode(self, mode):
         s = self.screen()
@@ -108,9 +123,10 @@ class Menu(rumps.App):
         self.status.title = s.describe()[:70]
         self.mirror.state = s.mode == 'mirror'
         self.world.state = s.mode == 'world'
-        for attr, (sub, label, unit) in self.values.items():
-            v = getattr(s, attr)
-            sub.title = '%s: %s%s' % (label, ('%.1f' % v) if attr == 'curve' else '%d' % v, unit)
+        for name, (_title, slider) in self.values.items():
+            self._label(name, s)
+            if abs(slider.value - getattr(s, name)) > 1e-6:
+                slider.value = getattr(s, name)
 
     def _list_sources(self, s):
         self._listed_at = time.monotonic()
@@ -146,6 +162,7 @@ def run(icon):
     import atexit
     # AppKit's terminate ends the process with C exit(), skipping Python's exit handlers (capture
     # ffmpeg would be orphaned, the terminal left in single-key mode): run them first.
+    rumps.events.before_quit.register(lambda: print('\nStopped.', flush=True))
     rumps.events.before_quit.register(atexit._run_exitfuncs)
     Menu(icon).run()
     NSProcessInfo.processInfo().endActivity_(activity)

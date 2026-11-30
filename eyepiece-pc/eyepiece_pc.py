@@ -320,12 +320,13 @@ def mac_screen(args):
     import world_screen
     screen = world_screen.WorldScreen(WIDTH, HEIGHT)
     screen.reload_if_edited()
-    for flag, name in (('screen_size', 'size'), ('curve', 'curve'), ('lens_fov', 'fov'),
-                       ('predict_ms', 'predict_ms'), ('display', 'display')):
+    for flag, name in (('screen_size', 'size'), ('curve', 'curve'), ('lens_fov', 'fov'), ('predict_ms', 'predict_ms')):
         if getattr(args, flag) is not None:
-            setattr(screen, name, getattr(args, flag))
-    if args.world:
-        screen.mode = 'world'
+            screen.set(name, getattr(args, flag), save=False)
+    if args.display is not None:
+        screen.display = args.display
+    if args.world or args.mirror:
+        screen.mode = 'world' if args.world else 'mirror'
     screen.save()
     CURRENT['screen'] = screen
     return screen
@@ -411,7 +412,8 @@ def parse_args(argv=None):
     p.add_argument('--blind-seconds', type=float, default=10.0,
                    help='give up on an encoder when the goggles show nothing for this long')
     p.add_argument('--world', action='store_true',
-                   help='macOS: a virtual screen that stays put in space as you turn your head')
+                   help='macOS: a virtual screen that stays put in space as you turn your head (the default)')
+    p.add_argument('--mirror', action='store_true', help='macOS: the picture fills the goggles\' view')
     p.add_argument('--screen-size', type=float, help='virtual screen width, degrees (saved setting if omitted)')
     p.add_argument('--curve', type=float, help='virtual screen curve: 0 flat .. 1 wraps around you')
     p.add_argument('--lens-fov', type=float, help="goggles' diagonal field of view, degrees (44 per DJI)")

@@ -34,8 +34,8 @@ python3 -m venv .venv
 1. **Plug in the cable first, then switch the goggles on.** To switch them on, press the power button once, then press and hold it for 2 seconds. Goggles that were switched on before the cable went in keep their port in phone mode, and the Mac won't see them.
 2. Start the program:
    ```bash
-   .venv/bin/python shramko_goggles_link.py            # uses your saved mode (mirror the first time)
-   .venv/bin/python shramko_goggles_link.py --world    # start in "fixed in space" mode
+   .venv/bin/python shramko_goggles_link.py            # your saved settings ("fixed in space" the first time)
+   .venv/bin/python shramko_goggles_link.py --mirror   # start with the picture filling the view
    ```
 3. The first time, macOS asks to let your terminal **record the screen**. Allow it in System Settings → Privacy & Security → Screen Recording, then run the command again.
 4. Wait for `READY`, then put the goggles on. To stop, use **Stop and quit** in the menu-bar icon, press Ctrl+C, or switch the goggles off.
@@ -50,8 +50,9 @@ While the program runs, a goggles icon sits in the menu bar:
 
 - **Mirror / Fixed in space:** switch modes live
 - **Recenter:** put the screen straight ahead of you again
-- **Screen size, Curve, Head prediction, Lens field of view:** each has its own submenu, with the current value shown in its title
+- **Sliders** for screen size, curve, left/right, down/up, distance, head prediction and lens field of view. The value shows above each slider, and changes apply as you drag.
 - **Capture:** each whole screen (built-in and external) or any open window. A window is cut out of its screen, so it must be visible: whatever covers it shows too. The cut follows the window if you move or resize it, and it switches screens if you drag the window to another display.
+- **Reset to defaults:** back to the values in the table below (keeps the capture choice)
 - **Open settings file:** opens the settings in TextEdit
 - **Stop and quit**
 
@@ -63,30 +64,38 @@ While the program runs, a goggles icon sits in the menu bar:
 
 ## Settings
 
-Every change from the menu or the keys is saved to `~/ShramkoGogglesLink/settings.json` and used next time. You can also edit that file while the program runs; changes apply within half a second:
+Every change from the sliders, menu or keys is saved to `~/ShramkoGogglesLink/settings.json` and used next time. You can also edit that file while the program runs; changes apply within half a second:
 
 ```json
 {
-  "mode": "world",
-  "size": 32.0,
-  "curve": 0.0,
-  "fov": 44.0,
+  "size": 52.0,
+  "curve": 0.1,
+  "x": 0.0,
+  "y": 0.0,
+  "z": 1.0,
   "predict_ms": 25.0,
+  "fov": 44.0,
+  "mode": "world",
   "display": 0
 }
 ```
 
-| Setting | Key | Range | Meaning |
-|---|---|---|---|
-| `mode` | `m` | `mirror` / `world` | Fills the view, or fixed in space |
-| `size` | `+` / `-` | 10–120 | Virtual screen width in degrees. At 32° the whole screen fits in the 44° view; go bigger and look around |
-| `curve` | `]` / `[` | 0–1 | 0 is flat, 1 is a cylinder centred on you |
-| `predict_ms` | `p` / `o` | 0–100 | How far ahead to predict your head motion. Raise it if the screen trails your head when you turn; lower it if the screen overshoots and wobbles when you stop |
-| `fov` | `.` / `,` | 10–120 | Lens field of view. 44 is DJI's spec; adjust it only if the screen slides slightly as you turn |
-| `display` | | 0, 1, … | Which screen to capture (also in the Capture menu) |
-| | `r` | | Recenter |
+| Setting | Default | Range | Key | Meaning |
+|---|---|---|---|---|
+| `size` | 52 | 10–120 | `+` / `-` | Screen width in degrees, seen from distance 1. About 32° fits entirely in the goggles' 44° view; bigger means looking around |
+| `curve` | 0.1 | 0–1 | `]` / `[` | 0 is flat, 1 is a cylinder centred on you |
+| `x` | 0 | −2 to 2 | | Move the screen left (−) or right (+) |
+| `y` | 0 | −1.5 to 1.5 | | Move the screen down (−) or up (+) |
+| `z` | 1 | 0.3–3 | | Distance. 2 is twice as far, so it looks half as big. Units are relative: 1 is the default distance |
+| `predict_ms` | 25 | 0–100 | `p` / `o` | How far ahead to predict your head motion. Raise it if the screen trails your head when you turn; lower it if the screen overshoots and wobbles when you stop |
+| `fov` | 44 | 30–60 | `.` / `,` | Lens field of view. 44 is DJI's spec; adjust it only if the screen slides slightly as you turn |
+| `mode` | `world` | `world` / `mirror` | `m` | Fixed in space, or fills the view |
+| `display` | 0 | 0, 1, … | | Which screen to capture (also in the Capture menu) |
+| | | | `r` | Recenter |
 
-The keys work while the program's terminal window is in front. Command-line options (`--world`, `--screen-size=60`, `--curve=0.5`, `--predict-ms=30`, `--lens-fov=44`, `--display=1`) override the file for that run and are saved too.
+The screen always faces straight ahead, like a monitor on a desk: moving it with `x`/`y` puts it off to the side rather than turning it toward you. Head tracking is rotation only, so leaning doesn't change your view of it.
+
+The keys work while the program's terminal window is in front. Command-line options (`--mirror`, `--world`, `--screen-size=60`, `--curve=0.5`, `--predict-ms=30`, `--lens-fov=44`, `--display=1`) override the file for that run and are saved too.
 
 ## Latency
 
