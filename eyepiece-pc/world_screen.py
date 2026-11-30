@@ -288,7 +288,10 @@ class Capture:
             [self.ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-f', 'avfoundation',
              '-capture_cursor', '1', '-framerate', str(CAPTURE_FPS), '-pixel_format', 'nv12',
              '-i', 'Capture screen %d:none' % display, '-vf', 'scale=%d:%d:flags=bilinear,format=yuv420p' % (tw, th),
-             '-f', 'rawvideo', 'pipe:1'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+             # passthrough: AVFoundation's 1 MHz timebase otherwise makes ffmpeg pad to "1000k fps" with copies,
+             # and the picture falls ever further behind (looked frozen in the goggles)
+             '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         threading.Thread(target=self._read, args=(self.proc, tw, th), daemon=True).start()
 
     def _read(self, proc, tw, th):
