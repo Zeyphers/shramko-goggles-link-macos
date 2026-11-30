@@ -779,7 +779,7 @@ def run_with_menu():
     threading.Thread(target=work, daemon=True).start()
     # returns only if AppKit's loop ends without quitting; the menu's Stop and Ctrl+C quit via AppKit,
     # which runs the exit handlers first (menubar.run)
-    menubar.run(str(HERE / 'packaging' / 'icon' / 'shramko-goggles-link.png'))
+    menubar.run()
     return 0
 
 

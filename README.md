@@ -48,7 +48,7 @@ You may see two `objc[...] Class AVF... is implemented in both` warnings at star
 
 While the program runs, a goggles icon sits in the menu bar:
 
-- **Mirror / Fixed in space:** switch modes live
+- **Mirror | Fixed in space:** a switch at the top; the status line under the title shows the mode and what is captured (sliders that only apply to "Fixed in space" grey out in Mirror)
 - **Recenter:** put the screen straight ahead of you again
 - **Sliders** for screen size, curve, left/right, down/up, distance, head prediction and lens field of view. The value shows above each slider, and changes apply as you drag.
 - **Capture:** each whole screen (built-in and external) or any open window. A window is cut out of its screen, so it must be visible: whatever covers it shows too. The cut follows the window if you move or resize it, and it switches screens if you drag the window to another display.
