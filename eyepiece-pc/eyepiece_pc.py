@@ -631,10 +631,11 @@ class KeyframeThumbs:
             self.cond.notify()
 
 
-def encoder_reader(stdout, fq, guard, stats, pts_clock, clock=time.monotonic, on_key=None):
+def encoder_reader(stdout, fq, guard, stats, pts_clock, clock=time.monotonic, on_key=None, splitter=None):
     """Thread: split the encoder output into AUs, strip filler, stamp pts, queue them.
-    ``on_key(au)`` gets every keyframe (the idle dim's picture check)."""
-    splitter = AccessUnitSplitter()
+    ``on_key(au)`` gets every keyframe (the idle dim's picture check). ``splitter``: anything with
+    feed(bytes) -> [au] and flush() -> [au]; Annex-B delimiter splitting when None."""
+    splitter = splitter or AccessUnitSplitter()
 
     def queue(units):
         for au in units:
@@ -799,6 +800,23 @@ def session(args, ffmpeg, capture, encoder, fps):
                           zoom=getattr(args, 'zoom', 1.0),
                           x264_threads=getattr(args, 'x264_threads', 1),
                           region=getattr(args, 'region', None), pan_port=pan_port)
+    world = None
+    if getattr(args, 'world_screen', None) is not None:
+        # fixed-in-space screen (opt-in): the grab goes through world_screen, the encoder reads its frames
+        import world_screen
+        args.headtrack = True
+        world = world_screen.WorldSource(args.world_screen,
+                                         world_screen.grab_command(ffmpeg, args.source, capture, args.display, fps),
+                                         fps, lambda: stats['pose'], log=args.on_stats, creationflags=NO_WINDOW)
+        enc_args = _encoder_args(encoder, fps, args.mbit, args.keyframe_seconds, getattr(args, 'x264_threads', 1))
+        if encoder == 'libx264' and getattr(args, 'x264_threads', 1) > 1:
+            enc_args[enc_args.index('ultrafast')] = 'superfast'   # sliced threads leave time for it (see parse_args)
+        cmd = ([ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error'] + world.input_args() +
+               (['-vf', 'format=nv12,hwupload'] if encoder == 'h264_vaapi' else []) + ['-fps_mode', 'vfr', '-an'] +
+               enc_args +
+               ['-flush_packets', '1'] + (['-frames:v', str(args.frames)] if args.frames else []) +
+               ['-f', 'flv', 'pipe:1'])          # FLV: each picture leaves when done (world_screen.FlvUnits)
+        world_screen.start_keys(args.world_screen, args.on_stats)
     try:
         sock = socket.create_connection((args.host, args.port), timeout=10)
     except OSError as e:
@@ -820,7 +838,9 @@ def session(args, ffmpeg, capture, encoder, fps):
                              daemon=True)
         t.start()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-                                creationflags=NO_WINDOW)
+                                stdin=subprocess.PIPE if world else None, creationflags=NO_WINDOW)
+        if world:
+            world.start(proc.stdin)
         if pan_port:
             pan = PanController(pan_port, stats, ppd=args.pan_ppd, invert_yaw=args.pan_invert_yaw,
                                 invert_pitch=args.pan_invert_pitch)
@@ -831,7 +851,8 @@ def session(args, ffmpeg, capture, encoder, fps):
         fq = FreshQueue(fps, args.keyframe_seconds)
         feeder = threading.Thread(target=encoder_reader,
                                   args=(proc.stdout, fq, PileUpGuard(), stats, PtsClock()),
-                                  kwargs={'on_key': getattr(args, 'on_keyframe', None)}, daemon=True)
+                                  kwargs={'on_key': getattr(args, 'on_keyframe', None),
+                                          'splitter': world_screen.FlvUnits() if world else None}, daemon=True)
         feeder.start()
         t0 = time.monotonic()
         last = t0
@@ -918,6 +939,8 @@ def session(args, ffmpeg, capture, encoder, fps):
         result['err'] = str(e)
     finally:
         result['seconds'] = time.monotonic() - (locals().get('t0') or time.monotonic())
+        if world is not None:
+            world.stop()
         if proc is not None:
             proc.kill()
             try:
@@ -1130,9 +1153,35 @@ def parse_args(argv=None):
                    help='force one screen grabber')
     p.add_argument('--blind-seconds', type=float, default=10.0,
                    help='give up on an encoder when the goggles show nothing for this long')
+    p.add_argument('--world', action='store_true',
+                   help='fixed-in-space screen: the picture stays put as you turn your head (needs numpy and '
+                        'opencv-python). In a terminal: m mirror / fixed, r recenter, + - size, ] [ curve')
+    p.add_argument('--world-size', type=float, default=52.0, help='--world: screen width in degrees (default 52)')
+    p.add_argument('--world-curve', type=float, default=0.1, help='--world: 0 flat .. 1 a cylinder around you (default 0.1)')
+    p.add_argument('--world-predict-ms', type=float, default=25.0,
+                   help='--world: draw the head pose this far ahead to hide the delay (default 25)')
     p.add_argument('--ffmpeg')
     p.add_argument('--quiet', action='store_true')
     args = p.parse_args(argv)
+    args.world_screen = None
+    if args.world:
+        if args.pan:
+            p.error('--world and --pan cannot be used together')
+        try:
+            import world_screen
+        except ImportError:
+            p.error('--world needs the Python packages numpy and opencv-python (pip install numpy opencv-python-headless)')
+        args.world_screen = world_screen.WorldScreen(size=args.world_size, curve=args.world_curve,
+                                                     predict_ms=args.world_predict_ms)
+        if IS_MAC and args.encoder is None:
+            # Head motion goes through the encoder. VideoToolbox via ffmpeg holds about 11 frames
+            # (112 ms at 100 fps, 223 ms at 50, measured on an M1 Max); x264 at 100 fps about 18 ms.
+            # The turning picture changes every pixel each frame: at 40 Mbit and one slice, ultrafast
+            # lost thin low-contrast lines (they stuck to the view). Superfast in 6 slices at 80 Mbit:
+            # +5 dB, half the line error, 134 fps encode (several slices decode fine on the goggles).
+            args.encoder, args.fps = 'libx264', args.fps or 100
+            args.x264_threads = 6 if args.x264_threads == 1 else args.x264_threads
+            args.mbit = 80 if args.mbit == 40 else args.mbit
     if not IS_LINUX:
         for flag, used in (('--pan', args.pan), ('--region', args.region),
                            ('--encoder h264_vaapi', args.encoder == 'h264_vaapi'),
