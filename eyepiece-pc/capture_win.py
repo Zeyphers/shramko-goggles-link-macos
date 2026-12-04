@@ -28,7 +28,8 @@ class WindowsBackend(CaptureBackend):
                         and a.gpu_capable):
                     ok, err = a.probe(capture, encoder, fps, True)
                     a.log('  try %-8s + %-10s on the screen\'s GPU (no copy): %s'
-                          % (capture, encoder, 'ok' if ok else 'no (%s)' % (err[:160] or 'failed')))
+                          % (capture, encoder, ('ok (%s)' % err[:160] if err else 'ok') if ok
+                             else 'no (%s)' % (err[:160] or 'failed')))
                     if ok:
                         found = True
                         yield Pipeline(capture, SCALE_GPU, encoder, monitor=a.display)

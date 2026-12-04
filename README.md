@@ -1,7 +1,7 @@
 <!-- SEO/GEO keywords: DJI Goggles 3 as a PC monitor, DJI Goggles 3 PC display over USB,
      fly an FPV simulator in DJI Goggles 3, mirror PC screen to DJI Goggles 3, head tracking,
-     no HDMI input on DJI goggles, low-latency USB video to DJI goggles, NVENC H.264 1080p,
-     use DJI goggles as a second monitor, DJI Goggles Integra / Goggles 2 PC screen (planned),
+     no HDMI input on DJI goggles, USB video to DJI goggles, NVENC H.264 1080p,
+     use DJI goggles as a second monitor, DJI Goggles Integra / Goggles 2 PC screen (experimental),
      ShramkoGSFPV FPV drone simulator in goggles -->
 
 # Shramko Goggles Link
@@ -12,7 +12,7 @@
 
 **Mirror your PC screen into DJI Goggles 3 over the USB cable — fly any FPV simulator in your goggles, with head tracking. Free and open source.** No HDMI input, no capture card: one launcher turns your monitor into a USB display for the goggles and streams it at 1080p, ~100 fps.
 
-Translations of the user part: [Français](docs/i18n/README.fr.md) · [Nederlands](docs/i18n/README.nl.md).
+Translations of the user part: [Français](docs/i18n/README.fr.md) · [Nederlands](docs/i18n/README.nl.md) · [Türkçe](docs/i18n/README.tr.md) · [Italiano](docs/i18n/README.it.md) · [Español](docs/i18n/README.es.md).
 
 **Works on DJI Goggles 3 today.** Pilots run it on firmware 01.00.1300, 1400 and 1600, and many pilots use it. Free and open source.
 
@@ -26,7 +26,7 @@ The program uses the goggles' own service mode and puts a small receiver on them
 
 [![Shramko Goggles Link demo: the Windows desktop inside DJI Goggles 3 over USB](https://img.youtube.com/vi/kaMC9F0RkKg/maxresdefault.jpg)](https://youtu.be/kaMC9F0RkKg)
 
-> **Status (v1.4.0):** works live on **DJI Goggles 3** (checked with the 1.4.0 installer on one unit, firmware 01.00.1400) — the PC monitor shows inside the goggles over USB, 1080p, 50 or 100 fps (99 sent per second in a 60 s run; 40-50 received with a simulator in front), with head tracking. The **DJI Goggles Integra / Goggles 2** path is designed but **not built or tested yet — planned / in progress**, never claim it works. Requires only **Windows 10/11 64-bit**: any graphics card (NVIDIA, AMD or Intel encode in hardware, otherwise the processor does) and **no DJI software**. The download is one file named with its version, `ShramkoGogglesLink-Setup-1.4.0.exe`. Details in [docs/STATUS.md](docs/STATUS.md).
+> **Status (v1.5.1):** works live on **DJI Goggles 3** (checked with the 1.4.0 installer on one unit, firmware 01.00.1400; the 1.5.1 fix for the receiver install on goggles with `/data/local/tmp` closed to root was checked live on one unit in its stock state; the 1.5.0 installer was run live on the goggles, see [docs/STATUS.md](docs/STATUS.md)) — the PC monitor shows inside the goggles over USB, 1080p, 50 or 100 fps (99 sent per second in a 60 s run; 40-50 received with a simulator in front), with head tracking. The **DJI Goggles Integra / Goggles 2** path is only an **experiment** since 1.5.0, behind `--experimental-bridge`, not confirmed on the code as released (see [below](#experimental-goggles-2-and-integra-new-in-150)). Requires only **Windows 10/11 64-bit**: any graphics card (NVIDIA, AMD or Intel encode in hardware, otherwise the processor does) and **no DJI software**. The download is one file named with its version, `ShramkoGogglesLink-Setup-1.5.1.exe`. Details in [docs/STATUS.md](docs/STATUS.md).
 
 > **🍎 macOS (unofficial port):** there is now a macOS version — mirror your Mac screen into DJI Goggles 3 using Apple's hardware encoder, at ~100 fps / 1080p with head tracking. Setup and usage are in **[mac/README.md](mac/README.md)**. Tested on Apple Silicon (M1 Pro), macOS 15+, Goggles 3 firmware 01.00.1600.
 
@@ -56,18 +56,51 @@ Made a video or a post about it? Open an issue or a discussion with the link and
 - **Do I need a capture card or an HDMI port on the goggles?** No. DJI Goggles 3 have no HDMI input; this streams hardware-encoded H.264 straight over the USB cable.
 - **Can I get head tracking out of DJI Goggles 3 into a PC game or simulator?** Yes — the goggles' pose (yaw/pitch/roll, 100 Hz) is sent to opentrack (UDP 4242), so you can look around.
 - **What do I need to run it?** Windows 10/11 64-bit and DJI Goggles 3 on a USB-C cable. Nothing else: no DJI Assistant 2, no particular graphics card. The program sets up the Windows USB driver by itself on the first run (one Windows confirmation).
-- **Does it work with DJI Goggles Integra or Goggles 2?** Not yet. Only DJI Goggles 3 is verified live today; the Integra / Goggles 2 path is designed but not built — see the Requirements table below.
+- **Does it work with DJI Goggles Integra or Goggles 2?** Only as an experiment, since 1.5.0, behind `--experimental-bridge` — see [Experimental: Goggles 2 and Integra](#experimental-goggles-2-and-integra-new-in-150) below. Only DJI Goggles 3 is verified live as the main path.
 - **Why does my PC not see DJI Goggles 3 on USB at all?** Usually the goggles are asleep, switched off, or were switched on before the cable was plugged in — see [The window says "Waiting for the goggles"](#the-window-says-waiting-for-the-goggles) below.
 
 ## What it does
 
-DJI goggles have no HDMI input, so you normally cannot show a computer monitor in them. Shramko Goggles Link makes the goggles a **USB display for your PC**: it captures the screen, encodes it to H.264 on your NVIDIA GPU (NVENC), sends it over the USB cable into the goggles, where a hardware decoder puts it on the lenses. The result is good enough to fly a simulator in: 1080p, ~100 fps, low latency, with the goggles' head tracking sent back to the PC.
+DJI goggles have no HDMI input, so you normally cannot show a computer monitor in them. Shramko Goggles Link makes the goggles a **USB display for your PC**: it captures the screen, encodes it to H.264 on your NVIDIA GPU (NVENC), sends it over the USB cable into the goggles, where a hardware decoder puts it on the lenses. The result is good enough to fly a simulator in: 1080p at 50 or 100 frames per second, with the goggles' head tracking sent back to the PC. The delay we measured, and what each number is, is in [docs/STATUS.md](docs/STATUS.md).
 
 - **One launcher, no manual steps.** It detects the goggles model over USB and runs the right path for you.
 - **DJI Goggles 3 (verified live):** a receiver runs in the goggles over USB-debug (ADB) root; a Windows sender (`eyepiece-pc`) streams NVENC H.264 and the Eyepiece protocol. The root and injected process last until the goggles are powered off; SELinux is set back to enforcing when the program stops (or it prints the recovery steps); files in `/vendor/natartos/` and `/data/local/tmp/` stay until `--uninstall`. It never writes to `/system`.
-- **DJI Goggles Integra / Goggles 2 (planned):** designed around the goggles' built-in *DJI Virtual Flight* mode (no modification), not yet built or tested.
+- **DJI Goggles Integra / Goggles 2 (experimental, new in 1.5.0):** through the goggles' built-in *DJI Virtual Flight* screen, behind `--experimental-bridge`; no head tracking. Run on real goggles by three people on two models on earlier code; not confirmed on the code as released.
 - **Head tracking:** the goggles' orientation (100 Hz) is forwarded to opentrack (UDP 4242) so you can look around in a simulator.
 - **Companion to our FPV simulator** — fly [ShramkoGSFPV](https://github.com/AndriiShramko/ShramkoGSFPV) in your goggles.
+
+## 360 video from a website (new in 1.5.0)
+
+`--web360` opens a 360 video site in a browser that the program starts itself, on the monitor that is streamed into the goggles. Turning your head turns the view of the site's own player.
+
+- **Start:** `--web360` (DeoVR), `--web360=youtube`, or `--web360=<address>`. It needs Chrome or Edge on the PC; the program uses its own browser profile, not yours. Without a browser the start is refused and nothing is started.
+- **You press play.** Advertisements and cookie questions are the site's: the program waits through an advertisement and says when head tracking is on again. DeoVR turns with the head only in full screen (press B in the browser).
+- **Options:** `--web360-fov <deg>` (field of view, 20 to 120, default 70), `--web360-hook=off` (DeoVR: use the site's own gyroscope setting instead), `--web360-display=keep` (never change the monitor mode), `--web360-predict-ms=0` (send the raw head pose, no prediction). They work only together with `--web360`.
+- **The monitor mode changes for the session.** With the default setting the program switches the streamed monitor to 1920x1080 at the highest refresh rate of at least 60 Hz that it offers, but only when the monitor runs below 60 Hz or is larger than 2560x1440, and puts the mode back at the end. `--web360-display=keep` never changes it.
+- **Keys in the browser window:** Z narrower, X wider, G 1:1, R centre, B full screen, P raw pose or ahead. Closing the window ends the mode; the goggles go on showing the screen.
+- **Delay.** The delay from a head turn to the picture is an estimate: it has not been measured with a camera and it is noticeable. The pieces we measured on our PC, and the piece we could not measure, are in [docs/STATUS.md](docs/STATUS.md) and the [release notes](docs/releases/1.5.0.md). Head prediction is on by default; the key P in the browser switches it. If you easily get motion sick, better not to try this mode yet.
+- **If the site's player fails** (YouTube showed "Something went wrong" in one of our runs), the program says so in one line; press F5 in the browser window and head tracking comes back by itself when the video plays. The program never clicks or reloads anything on the site. This reload has not yet been run on the goggles.
+- **Marks on DeoVR addresses.** An address on `deovr.com` that the program opens carries `utm_source=shramko_goggles_link&utm_medium=app&utm_campaign=web360`, unless the address has `utm_` marks of its own. DeoVR can see that the visit came from this program; nothing about you or your PC is in it. Addresses on YouTube are not changed.
+- **What is confirmed:** on our own Goggles 3, **DeoVR** is confirmed: in three runs the session set 1920x1080 at 60 Hz and put the monitor's mode back, head tracking came on, and the head pose arrived at 100 per second; in a further run, closing the program's window ended the session cleanly. **YouTube is experimental.** Nobody wore the goggles in these runs: the picture in the eyepiece and the view turning with your head are not yet confirmed; they were not checked with a camera in the live series of the release. On 2026-12-04 the built installer of 1.5.0 was run on one Goggles 3: it streamed the desktop, ran the real Liftoff: Micro Drones simulator while streaming, and started from a power-off cold start, installing the receiver from nothing; the goggles read stock after each run. What is not listed in docs/STATUS.md is not yet confirmed on the goggles.
+
+## Report a problem from the program (new in 1.5.0)
+
+After an error, after a run with trouble, when you press R, and at the next start after a run that did not end cleanly, the program offers to show what a report would contain. Nothing is sent until you press S on a preview you have seen: the preview is a text file, and S sends exactly that file. Keys 1 to 5 tick or untick a group: the run log and picture timeline (1), the PC: Windows, graphics, monitors, USB (2), the goggles: model, firmware, state at the end (3), the program that was in front when the picture stopped (4), a note or an e-mail that you write (5). Groups 1 to 3 are ticked in advance because they are technical and masked; 4 and 5 are never ticked in advance. User name, computer name, home folder, web addresses, e-mail addresses, Wi-Fi names and serial numbers are masked before the preview is written. This has not yet been sent from the installed program to the live site.
+
+## Experimental: Goggles 2 and Integra (new in 1.5.0)
+
+`--experimental-bridge` sends the PC screen to **DJI Goggles 2 or Integra** in their own *More > DJI Virtual Flight* screen. The code is from pull request #73 by itamarbeer and uses the engine goggles-bridge (GPL-3.0, carried unmodified; pinned to one commit and checked against file hashes before it is loaded).
+
+- **It needs:** Windows, DJI's own USB driver (it comes with DJI Assistant 2, Consumer Drones Series; the program does not change any driver), DJI Assistant 2 closed during the run (the program does not close it; if another program holds the goggles' USB link it says so and stops), and only one DJI device on USB.
+- **It does not do:** head tracking; the 360 modes (`--play360`, `--web360`) are refused together with this flag. Options: `--fps=60|100`, `--bridge-bitrate-mbps=<n>`, `--bridge-seconds=<s>`; `--bridge-probe` sends only an identity request and prints the reply.
+- **Who ran it:** three people on two models, on earlier versions of the code: the author on a Goggles 2 (firmware 01.13.00.00), Canaill51 on an Integra (firmware 01.09.00.00) and our own run on an Integra. The code as released and the installer have not yet been run on Goggles 2 or Integra. No claim for other firmware.
+
+`--experimental-n3-report` is for **DJI Goggles N3**, which is **not supported**: the program opens nothing on an N3. If you have already opened adb on your own N3, this mode asks for your consent, then only reads, and tells which steps of the Goggles 3 install would be possible. It writes nothing to the goggles. It has not been run on a real N3.
+
+## New checks while it runs (1.5.0)
+
+- If the goggles stop showing the picture while the PC keeps sending it, the program stops the stream, says so, and tries once to bring the picture back. Not yet confirmed on the goggles.
+- If the goggles refuse the first file the program copies to them (the `Permission denied` of issues #71, #79, #85, #87 and #122), the program stops there, installs nothing, reads a fixed set of read-only facts into the log and names the report file to send us. It does not fix the refusal. Not yet confirmed on the goggles.
 
 ## Requirements
 
@@ -77,7 +110,7 @@ DJI goggles have no HDMI input, so you normally cannot show a computer monitor i
 | Graphics card | Any | tried in order: NVIDIA (`h264_nvenc`), AMD (`h264_amf`), Intel (`h264_qsv`), then the processor (`libx264`, 60 fps). Tested live: NVIDIA and processor-only; AMD and Intel not yet tried on real hardware |
 | DJI Assistant 2 | No | works with its old driver (`libusb0_dji`), its new one (`libusb0_device`, Assistant from Aug 2023 on) and without it: then Windows' own WinUSB driver is bound to the goggles on the first run. An open DJI Assistant 2 is closed automatically, because it keeps the goggles to itself |
 | **DJI Goggles 3** | **Verified** | the only goggles tested working live today |
-| DJI Goggles Integra / Goggles 2 | Planned | path designed (DJI Virtual Flight), not built or tested yet |
+| DJI Goggles Integra / Goggles 2 | Experimental | only with `--experimental-bridge`; run by three people on two models on earlier code, not confirmed on the code as released; firmware 01.13.00.00 (Goggles 2) and 01.09.00.00 (Integra) were seen, no claim for others |
 | Android NDK r26+ | Build only | only if you build the on-goggles receiver from source (see Quick start) |
 
 ## Quick start

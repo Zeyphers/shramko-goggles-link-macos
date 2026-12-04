@@ -8,7 +8,8 @@ software. Authorship and licenses are preserved. Pinned commits are in THIRD_PAR
 - goggles-bridge — Copyright (c) Ammaar-Alam — GNU GPL-3.0
   https://github.com/Ammaar-Alam/goggles-bridge
   Role: Integra / Goggles 2 path (PC screen over USB), and the encoder front end reused for the
-  Goggles 3 path.
+  Goggles 3 path. The installer carries its goggles_bridge/ files at f153064, unmodified,
+  under goggles-bridge/; they stay under GPL-3.0 (licenses/goggles-bridge-SOURCE.txt).
 
 - toolya — Copyright (c) grom-labs — GNU AGPL-3.0
   https://github.com/grom-labs/toolya

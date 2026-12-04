@@ -39,6 +39,35 @@ PROFILES = {
 
 SUPPORTED_TEXT = 'This version works with DJI Goggles 3 (zv902) only.'
 
+# The experimental Goggles 2 / Integra path (orchestrator/bridge_goggles2.py). Only with this launcher flag
+# does a 'bridge' profile get anything beyond the identity request; zv900 / zv901 stay supported=False and
+# service_mode_allowed=False until the live gate of t4 passes.
+BRIDGE_FLAG = '--experimental-bridge'
+
+
+def bridge_codes():
+    """Model codes whose path is 'bridge' (zv900, zv901)."""
+    return {code for code, p in PROFILES.items() if p.path == 'bridge'}
+
+
+def dispatch(code, verdict, experimental=False):
+    """Which launcher path one DJI USB device takes, from classify_usb's (code, verdict), before any packet.
+
+    'receiver': the Goggles 3 path of 1.3.1 (zv902 by name and layout; also a device PnP cannot classify
+    at all, which that path asks for its identity and refuses unless it answers zv902).
+    'bridge': only with `experimental` (BRIDGE_FLAG), for a device known by name as a bridge model
+    (zv900 / zv901) or one whose USB layout is the Goggles 2 / Integra layout and whose name says no model
+    (the bridge path reads the identity first and streams only to E3T ZV900 / ZV901).
+    'refused': everything else known not to be a Goggles 3 (zv300, other named models), and every bridge
+    candidate without the flag: nothing is sent to it. Without the flag the result is exactly 1.3.1."""
+    if verdict == 'zv902':
+        return 'receiver'
+    if verdict == 'unknown':
+        return 'receiver'
+    if experimental and (code is None or code in bridge_codes()):
+        return 'bridge'
+    return 'refused'
+
 
 def _unknown(device_id):
     shown = device_id or 'no identity'
@@ -95,9 +124,10 @@ def _name_code(bus_name):
 def classify_usb(bus_name, tags):
     """(code, verdict) of one DJI USB device before any packet is sent to it.
 
-    tags: {interface number: tag}. verdict is 'zv902' (Goggles 3 by name and layout),
-    'not_zv902' (layout or name of another model: nothing is sent to it) or 'unknown'
-    (it may get the identity request 00/ff only)."""
+    tags: {interface number: tag}. verdict is 'zv902' (Goggles 3 by the name alone: the layout is
+    not checked, because our own Goggles 3 shows the bridge layout in stock mode on Windows; lead
+    decision 2026-12-04, t3-e-small.md), 'not_zv902' (layout or name of another model: nothing is
+    sent to it) or 'unknown' (it may get the identity request 00/ff only)."""
     code = _name_code(bus_name)
     bridge_layout = tags.get(0) == 'rndis' or tags.get(2) == 'storage'
     if code == 'zv902':

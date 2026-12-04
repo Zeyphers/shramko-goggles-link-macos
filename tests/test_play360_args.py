@@ -298,6 +298,7 @@ def test_session_feeds_the_encoder_from_the_player_and_stamps_render_time(monkey
         cmds.append((cmd, k.get('stdin')))
         return real_popen(cmd, **k)
     monkeypatch.setattr(ep_pc.ep, 'video_msg', video_msg)
+    ep_pc.size_lines_supported(ffmpeg)   # L2b: the real probe's answer, asked before the Popen spy (review R2)
     monkeypatch.setattr(ep_pc.subprocess, 'Popen', popen)
     rx = Receiver(20.0)
     lines = []

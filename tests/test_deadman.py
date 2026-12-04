@@ -166,8 +166,12 @@ def test_watchdog_not_starting_warns_on_console(monkeypatch):
     adb = deploy_armed(monkeypatch)
     adb.watchdog_fails = True
     said = []
-    dg.deploy(adb, log=lambda s: None, warn=said.append)
-    assert len(said) == 1 and 'watchdog' in said[0] and 'powered off' in said[0]
+    # fix-tmp-order round 3 (live C12): 1.5.0 warned and streamed on permissive with no watchdog; now the run stops
+    # before anything is installed and the PC sets SELinux back (no watchdog of the session exists)
+    with pytest.raises(SystemExit) as ei:
+        dg.deploy(adb, log=lambda s: None, warn=said.append)
+    assert 'watchdog' in str(ei.value) and 'did not start' in str(ei.value)
+    assert adb._enforcing() and not any('remount,rw' in c for c in adb.calls)
 
 
 def test_quit_lets_the_watchdog_stop_then_ends_it_before_the_pc_checks():

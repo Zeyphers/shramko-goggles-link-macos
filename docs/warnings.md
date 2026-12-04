@@ -45,7 +45,7 @@ When you check by adb: right after the goggles' SELinux is set back to enforcing
 - **Verified by us on real goggles:** DJI Goggles 3, firmware 01.00.1400, on a Windows laptop with an RTX 3070 (the 1.3.0 live gate).
 - **Reported working by users:** DJI Goggles 3 on firmware 01.00.1300, 01.00.1400 and 01.00.1600.
 - **Not verified:** other firmware versions, AMD and Intel hardware encoders on real hardware, a DJI update with our files present.
-- **Other models are refused:** DJI Goggles Integra, Goggles 2, Goggles N3 and unknown devices get no service-mode command; the program says what it found and changes nothing. Integra and Goggles 2 support is being worked on by the community. Two DJI Goggles 3 on one PC need `--goggles <name>`.
+- **Other models are refused:** DJI Goggles Integra, Goggles 2, Goggles N3 and unknown devices get no service-mode command; the program says what it found and changes nothing. The one exception is the experimental flag `--experimental-bridge` for Goggles 2 and Integra (since 1.5.0; run by three people on two models on earlier code; no claim for other firmware). The N3 is not supported and the program opens nothing on it. Two DJI Goggles 3 on one PC need `--goggles <name>`.
 
 ## What users reported
 

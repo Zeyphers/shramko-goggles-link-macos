@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-__version__ = '1.4.0'
+__version__ = '1.5.1'
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / 'orchestrator'))
@@ -124,9 +124,10 @@ def quick_edit_off(kernel32):
         return False
 
 
-def log_only(text):
+def log_only(text, mark=True):
     """Details for the log file that would only be noise in the window."""
-    _progress()
+    if mark:
+        _progress()
     if LOG['fh']:
         try:
             LOG['fh'].write(text.rstrip('\n') + '\n')
@@ -135,9 +136,10 @@ def log_only(text):
             pass
 
 
-def console_status(line):
+def console_status(line, mark=True):
     """A status line that overwrites itself in the window (and is not written to the log)."""
-    _progress()
+    if mark:
+        _progress()
     out = LOG['console'] or sys.stdout
     try:
         out.write('\r' + line[:118].ljust(118))
@@ -146,8 +148,15 @@ def console_status(line):
         pass
 
 
-def say(text=''):
-    _progress()
+def plain_stats_line(line):
+    """An ordinary periodic stats line (logged one in ten); every other `on_stats` line is an event and is always
+    logged (d1.2: `picture stopped:`, `picture back:`, restarts, capture restart were thinned away)."""
+    return ' fps avg |' in line or (line.startswith('web360: ') and ' | view ' in line)
+
+
+def say(text='', mark=True):
+    if mark:
+        _progress()
     print(text, flush=True)
 
 
@@ -159,8 +168,10 @@ FLAGS = {'--selfcheck', '--restore-usb', '--version', '--about', '--scan-report'
          '--help', '-h',
          '--no-update-check',             # 1.3.1 contract 6: read by update_notice.at_start (lane d)
          '--goggles-buttons',             # 1.3.1 lane b2: experimental button grab (bridge -b), off by default
+         '--experimental-bridge',         # t4-a: Goggles 2 / Integra path (orchestrator/bridge_goggles2.py), off by default
          '--list-monitors', '--tune-full', '--tuning-json'}   # T2 contract 9: passed on to the sender as they are
 BUTTONS_FLAG = '--goggles-buttons'
+BRIDGE_FLAG = '--experimental-bridge'    # = device_profiles.BRIDGE_FLAG
 TUNING_FLAGS = ('--list-monitors', '--tune-full', '--tuning-json')
 REPORT_FLAGS = ('--list-monitors', '--tuning-json')     # answer and exit: no goggles, no guard, no admin, no adb
 PLAY360_FLAGS = ('--play360', '--fov360', '--predict360-ms')   # contract 15 (t5-a stage 5): the 360 player
@@ -172,6 +183,19 @@ STREAM_PREFIXES = ('--encoder', '--capture', '--fps', '--frames', '--idle-minute
                    '--preset', '--monitor', '--framing',   # T2 contract 9 (t2-b stage 8); --framing: t2-a
                    '--latprobe', '--latprobe-dir',   # contract 14 probe mode
                    *PLAY360_FLAGS)
+# web360: lane t3-a stage 4, a 360 video site in our own browser; bare `--web360` = deovr (stream_options)
+WEB360_FLAGS = ('--web360', '--web360-fov', '--web360-hook',
+                '--web360-display', '--web360-predict-ms')   # stages L5 and L3 (chat 21)
+FLAGS.add(WEB360_FLAGS[0])
+N3_REPORT_FLAG = '--experimental-n3-report'     # lane n3-a: read-only N3 readiness report over an open adb
+FLAGS.add(N3_REPORT_FLAG)
+STREAM_VALUE_FLAGS += WEB360_FLAGS[1:]
+VALUE_FLAGS |= set(WEB360_FLAGS[1:])
+STREAM_PREFIXES += WEB360_FLAGS
+BRIDGE_PREFIXES = ('--bridge-bitrate-mbps', '--bridge-seconds')   # bridge path only, accepted only with BRIDGE_FLAG
+BRIDGE_ONLY_FLAGS = {'--bridge-probe'}  # = bridge_goggles2.BRIDGE_FLAGS; accepted only with BRIDGE_FLAG
+# int pr73 (lead 22): the 360 player and the 360 site are Goggles 3 path features; with BRIDGE_FLAG they are refused
+NOT_WITH_BRIDGE = PLAY360_FLAGS + WEB360_FLAGS
 # t2-w r2 M1: the names are matched exactly (`--mon=X` or `--latprobe-d=X` would be argparse abbreviations in the
 # sender, a value the launcher never checked), and each is taken once: argparse keeps the LAST of a repeated key.
 
@@ -180,6 +204,12 @@ def stream_name(a):
     """`--name` of a `--name=value` the sender gets, else None (exact names only, no abbreviations)."""
     name, eq, _ = a.partition('=')
     return name if eq and name in STREAM_PREFIXES else None
+
+
+def bridge_name(a):
+    """`--name` of a `--name=value` the bridge path takes (exact names only), else None."""
+    name, eq, _ = a.partition('=')
+    return name if eq and name in BRIDGE_PREFIXES else None
 
 
 VIDEO_EXTENSIONS = ('.mp4', '.m4v', '.mov', '.mkv', '.webm', '.avi')
@@ -283,6 +313,9 @@ def stream_options(argv):
     out, seen, k = [], set(), 0
     while k < len(argv):
         a = argv[k]
+        # web360: the bare flag is the DeoVR start; as a --name=value it is counted once like the others
+        if a == WEB360_FLAGS[0]:
+            a = WEB360_FLAGS[0] + '=deovr'
         if a in STREAM_VALUE_FLAGS:
             if k + 1 >= len(argv) or argv[k + 1].startswith('--'):
                 raise SystemExit(f'{a} needs a value: nothing was started')
@@ -302,6 +335,10 @@ def stream_options(argv):
         elif a in TUNING_FLAGS:
             out.append(a)
         k += 1
+    # web360 (chat 21): the 360 site's options reach the sender only together with --web360
+    alone = [n for n in (o.partition('=')[0] for o in out) if n in WEB360_FLAGS[1:]]
+    if alone and WEB360_FLAGS[0] not in seen:
+        raise SystemExit(f'{alone[0]} works only together with --web360: nothing was started')
     return out
 
 
@@ -456,15 +493,19 @@ def tune_before_goggles(options):
 
 def check_argv(argv):
     """Return the first argument this launcher does not know, or None."""
+    bridge = BRIDGE_FLAG in argv
+    flags = FLAGS | (BRIDGE_ONLY_FLAGS if bridge else set())
     k = 0
     while k < len(argv):
         a = argv[k]
         if a in VALUE_FLAGS:
             k += 2
             continue
-        if a not in FLAGS and not stream_name(a):
+        if a not in flags and not stream_name(a) and not (bridge and bridge_name(a)):
             return a
         k += 1
+    if bridge and PROBE_FLAG_ARG in argv and ('--restore-usb' in argv or '--selfcheck' in argv):
+        return PROBE_FLAG_ARG        # t4-c r2: the probe is never silently ignored next to another command
     return None
 
 
@@ -475,6 +516,9 @@ def usage():
             '                            --selfcheck prints, e.g. Goggles3-753XN9N702FSPF\n'
             '  --selfcheck               list the DJI devices on USB, change nothing\n'
             '  --scan-report             read-only SELinux report for a bug report\n'
+            '  --experimental-n3-report  DJI Goggles N3 (not supported): a read-only report over an adb\n'
+            '                            connection that is already open; writes nothing to the goggles;\n'
+            '                            needs version 1.5.0 or later\n'
             '  --uninstall               remove the receiver files from the goggles\n'
             '  --restore-usb             undo the USB driver change on this PC\n'
             '  --once                    do not wait for the goggles again after the picture ends\n'
@@ -486,6 +530,11 @@ def usage():
             '                            takes their buttons, Back on the goggles stops the picture\n'
             '  --idle-minutes=<m>       dim the picture after it has not changed for m minutes\n'
             '                            (default 10, 0 = never; protects the goggles\' screens)\n'
+            '  --experimental-bridge     experimental: DJI Goggles 2 in their More > DJI Virtual Flight\n'
+            '                            screen (goggles-bridge path, no head tracking); with it:\n'
+            '                            --fps=60|100, --bridge-bitrate-mbps=<n>, --bridge-seconds=<s>\n'
+            '  --bridge-probe            with --experimental-bridge: send one identity request, print the\n'
+            '                            reply and stop; no picture is sent\n'
             '  --preset latency|fps|quality   automatic tuning goal (default: fps on laptops with two\n'
             '                            graphics chips, latency elsewhere)\n'
             '  --monitor <n|name>        which monitor to show (default: the main one)\n'
@@ -500,6 +549,13 @@ def usage():
             '                            view follows the head. Dropping a video on the program does the same\n'
             '  --fov360 <deg>            360 player: field of view, 30 to 110 (default 60)\n'
             '  --predict360-ms <ms>      360 player: head prediction; auto (default), 0 = off, up to 200\n'
+            # web360: lane t3-a stage 4
+            '  --web360[=deovr|youtube|<address>]   open a 360 video site in Chrome or Edge on the\n'
+            '                            streamed monitor; turning your head turns the view (default: deovr)\n'
+            '  --web360-fov <deg>        360 site: field of view, 20 to 120 (default 70)\n'
+            '  --web360-hook=off         DeoVR: use the site\'s own gyroscope setting instead\n'
+            '  --web360-display=keep     360 site: never change the monitor mode\n'
+            '  --web360-predict-ms=0     360 site: send the raw head pose (no prediction)\n'
             '  --about, --version, --help\n'
             'Free and open source (AGPL-3.0), not affiliated with DJI, provided as is; you use it at your own risk.\n'
             f'How it works and the full terms: {DETAILS}')
@@ -546,6 +602,16 @@ def remember_device(name):
         log_only('update check: remember_device failed: %r' % e)
 
 
+def park_if_deadman_stopping():
+    """Review 21 m1: once dead-man fired (deadman.STOPPING, set only when a --web360 step is registered) the
+    launcher's thread waits in dead-man's own park_if_stopping for the exit and sends the goggles nothing.
+    Without --web360 STOPPING is never set: returns at once. Same lookup as deploy's gate (a missing module or
+    helper = no gate, as 1.4.0)."""
+    park = getattr(sys.modules.get('deadman'), 'park_if_stopping', None)
+    if park is not None:
+        park()
+
+
 def ended_on_goggles(deploy, adb):
     """Contract 2: True only when lane b's read-only check says the bridge ended by a Back press.
     Missing function, error or doubt = False (the 1.3.0 behaviour: wait and redeploy)."""
@@ -588,9 +654,10 @@ def show_start_notice():
 
 # ---------------------------------------------------------------------------------------------
 
-def selfcheck():
-    """Print one PASS/FAIL line per prerequisite. Return 0 if all pass else 1."""
-    ok = True
+def selfcheck(bridge=False):
+    """Print one PASS/FAIL line per prerequisite. Return 0 if all pass else 1. The Goggles 2 / Integra lines
+    only with bridge=True (--experimental-bridge): without the flag the lines are those of 1.5.0 without PR #73."""
+    ok, unsupported = True, False
     import eyepiece_pc
     import deploy_goggles3 as deploy
     import goggles_usb
@@ -636,11 +703,39 @@ def selfcheck():
         import device_profiles
         import winpnp
         verdicts = {'unknown': 'model unknown (identity request only)', 'not_zv902': 'not Goggles 3'}
+        refused = []                             # t3-e item 1 (#7): ids of DJI devices of another model
+        bridged = []                             # int pr73: ids of Goggles 2 / Integra, only with the flag
         for d in winpnp.dji_devices():           # PnP data only: nothing is opened or sent here
             layout = ' '.join(f'MI_{mi:02X}={tag}' for mi, tag in sorted(d['layout'].items())) or '-'
             model = device_profiles.lookup(d['code']).name if d['code'] else verdicts.get(d['verdict'], d['verdict'])
             print(f"INFO  DJI device {d['bus_name'] or '(no name)'} ({d['instance_id']}) "
                   f"port {d['port'] or '?'}: interfaces {layout} -> {model}")
+            # int pr73: with the flag a Goggles 2 / Integra (dispatch 'bridge') is neither refused nor opened here;
+            # the bridge lines below speak for it. Without the flag `bridged` stays False: the t3-e lines.
+            on_bridge = bridge and device_profiles.dispatch(d['code'], d['verdict'], experimental=True) == 'bridge'
+            if on_bridge:
+                bridged += [n['id'] for n in d.get('nodes') or ()]
+            elif d['verdict'] == 'not_zv902':
+                refused += [n['id'] for n in d['nodes']]
+                name = model if d['code'] else 'DJI device %s' % (d['bus_name'] or '(no name)')
+                print(f'FOUND  {name} on USB: this version works with DJI Goggles 3 only; nothing was sent to it')
+            if not bridge:
+                continue
+            try:
+                import bridge_goggles2
+                for line in bridge_goggles2.selfcheck_lines(d):      # PnP data and files only
+                    print(line)
+            except Exception as e:  # noqa: BLE001
+                print('INFO  Goggles 2 / Integra path: %s' % e)
+        if bridge:                               # frozen: one line, bundled goggles-bridge vs its manifest
+            try:
+                import bridge_goggles2
+                line = bridge_goggles2.bundle_line()
+            except Exception as e:  # noqa: BLE001
+                line = 'FAIL  Goggles 2 / Integra path: %s' % e
+            if line:
+                print(line)
+                ok = ok and not line.startswith('FAIL')
         try:
             nodes = winpnp.list_goggles()
         except device_profiles.TwoGoggles as e:
@@ -649,6 +744,10 @@ def selfcheck():
         m = winpnp.mode(nodes)
         if m == 'absent':
             print(absent_text(os.environ.get('SHRAMKO_GOGGLES')))
+        elif any(n['id'] in refused for n in nodes):   # the device the program would take is refused: no PASS
+            unsupported = True
+        elif any(n['id'] in bridged for n in nodes):   # int pr73: Goggles 2 / Integra, flag on: never opened here
+            pass
         else:
             print('PASS  goggles on USB, mode: %s' % m)
             print(winpnp.describe(nodes))
@@ -660,6 +759,9 @@ def selfcheck():
             except BaseException as e:  # noqa: BLE001
                 print('INFO  USB link: %s' % e)
         print('INFO  DJI USB libraries on this PC: %s' % (', '.join(goggles_usb.libusb0_dlls()) or 'none (not needed)'))
+    if unsupported:                              # lead decision 5 (t3-00-common): never PASS then
+        print('selfcheck: UNSUPPORTED MODEL')
+        return 1
     print('selfcheck: %s' % ('PASS' if ok else 'FAIL'))
     return 0 if ok else 1
 
@@ -945,6 +1047,92 @@ def adb_wait_text(adb, winpnp):
     return '\n'.join(lines)
 
 
+PROBE_FLAG_ARG = '--bridge-probe'
+BRIDGE_UNAVAILABLE_TEXT = ('--experimental-bridge is not available in this build. Nothing was sent to the goggles.')
+
+
+def probe_not_bridge_text(dev):
+    """--bridge-probe with a device the dispatch does not send to the bridge path (t4-c r1 B1, r2 wording)."""
+    import device_profiles
+    code, verdict = dev.get('code'), dev.get('verdict')
+    shown = '%s, %s' % (dev.get('bus_name') or 'no name', verdict or 'no verdict')
+    if verdict == 'zv902':
+        what = 'a DJI Goggles 3'
+    elif code:
+        what = 'another model (%s), not a Goggles 2' % device_profiles.lookup(code).name
+    else:
+        what = 'a device that could not be told apart by its USB data'
+    return ('--bridge-probe is for DJI Goggles 2 / Goggles Integra only. The device on USB (%s) is %s.\n'
+            '  Nothing was sent to it, no driver was set up and no program was closed.' % (shown, what))
+
+
+def bridge_import_stop():
+    """--experimental-bridge: a bridge_goggles2 that is missing or cannot be imported (t4-c r1 m2) gives
+    BRIDGE_UNAVAILABLE_TEXT, nothing else done. The frozen build runs the path as a source run does (owner's
+    decision 2026-12-04, replaces D7): goggles-bridge comes from the bundle, checked against its manifest."""
+    try:
+        import bridge_goggles2  # noqa: F401
+    except Exception as e:  # noqa: BLE001 - missing from the bundle or broken: refuse, nothing sent
+        log_only('bridge path: bridge_goggles2 cannot be imported: %r' % e)
+        raise Fatal(BRIDGE_UNAVAILABLE_TEXT) from None
+
+
+def bridge_path(argv):
+    """--experimental-bridge (t4-a): choose the path from PnP data before any packet, then run the bridge.
+
+    True when this call handled the device: the Goggles 2 / Integra stream ran (orchestrator/bridge_goggles2.py),
+    or the device was refused with Fatal. False when the device on USB is a Goggles 3 (or one PnP cannot
+    classify): the caller continues with the 1.3.1 path, which stays as it is. Without the flag this is never
+    called. The bridge path never binds a driver and sends only heartbeat, identity, simulator mode, video.
+    It never closes or ends DJI Assistant 2 (D6): a running one gets one line; a busy claim stops the run (D17)."""
+    bridge_import_stop()                 # module missing or broken: the "not available" text at once
+    import bridge_goggles2 as bridge
+    import device_profiles
+    import winpnp
+    say(bridge.EXPERIMENTAL_NOTICE)
+    log_only('bridge path: on (%s)' % BRIDGE_FLAG)
+    try:
+        dev = bridge.wait_for_device(winpnp, say, log_only)
+    except bridge.BridgeError as e:
+        raise Fatal(str(e)) from None
+    path = device_profiles.dispatch(dev['code'], dev['verdict'], experimental=True)
+    log_only('bridge path: device %s (%s) code %s verdict %s -> %s'
+             % (dev['bus_name'], dev['instance_id'], dev['code'], dev['verdict'], path))
+    if bridge.PROBE_FLAG in argv and path != 'bridge':    # t4-c r1 B1: the probe never reaches another path
+        log_only('bridge path: %s refused, device not on the bridge path' % bridge.PROBE_FLAG)
+        raise Fatal(probe_not_bridge_text(dev))
+    if path == 'receiver':
+        return False
+    if path != 'bridge':
+        if dev['code']:
+            remember_device(device_profiles.lookup(dev['code']).name)       # contract 6, hook 2
+        raise Fatal(not_goggles3_text(dev['bus_name'], dev['code']))
+    try:
+        procs = winpnp.dji_assistant_processes()       # read only: never closed or ended on this path (D6)
+    except Exception as e:  # noqa: BLE001
+        procs = []
+        log_only('DJI Assistant 2 check failed: %r' % e)
+    if procs:
+        say('DJI Assistant 2 is open. This program does not close it. If the run stops with "Close DJI Assistant 2", '
+            'close it yourself and start again.')
+        log_only('DJI Assistant 2 running: %d process(es), left open' % len(procs))
+    ffmpeg = None
+    try:
+        import eyepiece_pc
+        ffmpeg = eyepiece_pc.find_ffmpeg()
+    except BaseException as e:  # noqa: BLE001 - the bridge has its own search (winget links)
+        log_only('ffmpeg of the Goggles 3 path not found (%s); the bridge path searches by itself' % e)
+    log_only(environment_report())
+    log_dir = LOG['path'].parent if LOG['path'] else None
+    try:                                 # the one-device rule (D5) is checked by the bridge before every open
+        summary = bridge.run_bridge(dev, argv, say, log_only, status=console_status, ffmpeg=ffmpeg,
+                                    log_dir=log_dir, pnp=winpnp.dji_devices, remember_device=remember_device)
+    except bridge.BridgeError as e:
+        raise Fatal(str(e)) from None
+    log_only('bridge path summary: %s' % summary)
+    return True
+
+
 def _bind_allowed(nodes):
     """Service-mode driver setup only on a device PnP calls Goggles 3 or cannot classify."""
     import winpnp
@@ -969,6 +1157,9 @@ def reach_service_mode(adb, first=True):
     adb_since = None
     adb_bound = False
     while True:
+        # review 21 m1: once dead-man fired (only a --web360 session sets it) no adb query and no service-mode
+        # switch; the thread waits for dead-man's exit. Without --web360 STOPPING is never set: a no-op.
+        park_if_deadman_stopping()
         try:
             if adb.find_goggles():      # only a serial whose getprop says e3t_zv902 (rule 2)
                 if wait is not None:
@@ -1120,6 +1311,7 @@ def reach_service_mode(adb, first=True):
         model = info.get('model') or ('DJI goggles (%s)' % info.get('device_id'))
         say('%s, firmware %s - turning on service mode (temporary, until the goggles are switched off)...'
             % (model, info.get('firmware')))
+        park_if_deadman_stopping()     # review 21 m1: the switch itself, after detect() on the same round
         try:
             ok = g.enable(log=lambda s: log_only('    ' + s))
         except goggles_usb.UsbBusy:
@@ -1190,6 +1382,21 @@ def take_instance_guard(argv):
     raise SystemExit(SECOND_COPY_RC)
 
 
+DISPLAY_FREE = ('--selfcheck', '--version', '--help', '-h', '--about')   # work on PCs without a display
+
+
+def display_check_at_start(argv):
+    """web360 L5 (chat 21): `eyepiece_pc.display_startup` for every mode but DISPLAY_FREE. It restores only a mode
+    whose switching process is gone (pid + start time in the note); a failure here is one line, never a stop."""
+    if any(f in argv for f in DISPLAY_FREE):
+        return
+    try:
+        import eyepiece_pc
+        eyepiece_pc.display_startup(say)
+    except Exception as e:  # noqa: BLE001 - the program goes on in any case
+        say('Display mode check skipped (%s).' % e)
+
+
 def main():
     argv = dropped_video(sys.argv[1:])   # contract 15: a video dropped on the program plays in 360
     if argv[:1] == ['--bind-winusb']:
@@ -1197,6 +1404,9 @@ def main():
     unknown = check_argv(argv)
     if unknown is not None:
         say(usage())
+        if unknown == PROBE_FLAG_ARG and BRIDGE_FLAG in argv:
+            raise SystemExit('--bridge-probe cannot be combined with --restore-usb or --selfcheck: '
+                             'nothing was started')
         raise SystemExit(f'unknown option {unknown!r}: nothing was started')
     if '--help' in argv or '-h' in argv:
         say(usage())
@@ -1214,11 +1424,27 @@ def main():
     if '--version' in argv:
         say(__version__)
         return
+    mixed = [a for a in argv if BRIDGE_FLAG in argv and a.partition('=')[0] in NOT_WITH_BRIDGE]
+    if mixed:                            # int pr73: the 360 player / 360 site are not on the Goggles 2 path
+        raise SystemExit(f'{mixed[0].partition("=")[0]} cannot be combined with {BRIDGE_FLAG}: nothing was started')
     options = stream_options(argv)       # a missing value stops here, before anything is started
     probe = latprobe_options(argv, options)   # contract 14: a wrong probe value stops here too
-    checked = sender_args(argv, options)   # t2-w r2 M1: the sender's own parse, before the goggles
-    monitor_option(argv, options, checked)   # t2-w r1 M1: an unknown --monitor stops here, before the goggles
-    play360_info = play360_option(checked)   # contract 15: no file / not a 360 video stops here, before the goggles
+
+
+    def sender_checks():
+        """The sender's own parse of the stream options, before any goggles contact (t2-w r2 M1, r1 M1,
+        contract 15). Not on the bridge path: there the picture is not the sender's, and its values
+        (--capture=gfxcapture, --encoder=nvenc, --fps=100) are checked by bridge_goggles2.check_settings;
+        once a Goggles 3 turned up and the 1.3.1 path continues, this runs before that path's goggles contact."""
+        parsed = sender_args(argv, options)
+        monitor_option(argv, options, parsed)   # an unknown --monitor stops here, before the goggles
+        return parsed, play360_option(parsed)   # no file / not a 360 video stops here, before the goggles
+
+    bridge_run = BRIDGE_FLAG in argv and os.name == 'nt' and '--scan-report' not in argv and '--uninstall' not in argv
+    checked = play360_info = None
+    if not bridge_run:
+        checked, play360_info = sender_checks()
+    display_check_at_start(argv)         # web360 L5: a mode left by a killed 360 session comes back (any mode)
     if any(f in argv for f in REPORT_FLAGS):   # contract 9: no USB, no adb, no goggles, no elevation
         if '--tune-full' in argv:        # it starts measuring ffmpeg runs: one copy per PC first
             take_instance_guard(argv)
@@ -1226,18 +1452,38 @@ def main():
         args = eyepiece_pc.parse_args(['--source', 'desktop', '--quiet'] + options)
         raise SystemExit(eyepiece_pc.tuning_report(args, out=say) or 0)
     take_instance_guard(argv)            # one copy per PC: decided here, before any USB, adb or goggles contact
+    if N3_REPORT_FLAG in argv:           # lane n3-a: no service mode, no DUML, no USB write; reads over adb only
+        raise SystemExit(n3_report_mode())
     if '--restore-usb' in argv:
         raise SystemExit(restore_usb())
     if '--selfcheck' in argv:
-        raise SystemExit(selfcheck())
+        raise SystemExit(selfcheck(bridge=True) if BRIDGE_FLAG in argv else selfcheck())   # no flag: c7a3d50 call
     if '--scan-report' not in argv and '--uninstall' not in argv:
         options = tune_before_goggles(options)   # review bb r1 M1: measure before any goggles contact
+
+    notice_shown = False
+    if bridge_run:
+        bridge_import_stop()             # module missing or broken: the "not available" text, no notice, no wait
+        show_start_notice()              # printed before any packet or write to goggles; asks nothing
+        feedback_start()                 # int pr73: once, right after the one notice (as on the 1.3.1 path)
+        notice_shown = True             # also: the update check below already ran (m1: once per start)
+        update_check_at_start(argv)      # contract 6, hook 1: a stream start
+        if bridge_path(argv):            # Goggles 2 / Integra: streamed on the bridge path (or refused)
+            return
+        # a Goggles 3 is on USB: the 1.3.1 path below, unchanged (plan: "Goggles 3 on USB: the 1.3.1 path")
+        checked, play360_info = sender_checks()   # the sender's parse, as without the flag
+    if '--bridge-probe' in argv:         # t4-c r1 B1: the probe flag never reaches the 1.3.1 path (any reason)
+        log_only('bridge probe: not on the bridge path, nothing done')
+        raise Fatal('--bridge-probe runs only on the DJI Goggles 2 / Goggles Integra path (Windows, without '
+                    '--scan-report or --uninstall).\n  Nothing was sent to the goggles.')
 
     import deploy_goggles3 as deploy
     import eyepiece_pc
 
-    show_start_notice()                  # printed before any packet or write to goggles; asks nothing
-    if '--scan-report' not in argv and '--uninstall' not in argv:
+    if not notice_shown:
+        show_start_notice()              # printed before any packet or write to goggles; asks nothing
+        feedback_start()                 # d1.3: run.state, (d) line, queue flush, key thread; never blocks
+    if not notice_shown and '--scan-report' not in argv and '--uninstall' not in argv:
         update_check_at_start(argv)      # contract 6, hook 1: plain stream start only
     if os.name == 'nt':
         try:
@@ -1248,10 +1494,11 @@ def main():
             pass
     log_only(environment_report())
     adb = deploy.Adb(deploy.find_adb())
-    if '--scan-report' in argv:          # read-only SELinux report for volunteers: never writes
+    FB['adb'] = adb                      # d2: read only by goggles_end_state() in run(), after main() returned
+    if '--scan-report' in argv:         # read-only SELinux report for volunteers: never writes
         reach_service_mode(adb)
         deploy.scan_report(adb, log=say)
-        say('Nothing was changed on the goggles. Send the line above and the report file named below.')
+        say('Nothing was changed on the goggles. Send the lines above and the report file named below.')
         return
     import deadman                       # window closed / log-off / shutdown: tell the goggles to stop (t1-d)
     deadman.install(adb, active=lambda: deadman.session_active(deploy.SESSION), log=log_only)
@@ -1264,8 +1511,10 @@ def main():
             import notices
             raise Fatal(f'Uninstall stopped for safety: {e}\n'
                         f'{notices.RECOVERY or "  Switch the goggles off and on."}') from e
+        except deploy.TmpRefused as e:               # t3-c H8: the first upload refused; this run installed nothing
+            raise Fatal(deploy.UNINSTALL_TMP_REFUSED_TEXT.format(summary=e.summary)) from e
         return
-    if BUTTONS_FLAG in argv:             # lane b2: one calm line, stream start only
+    if BUTTONS_FLAG in argv:            # lane b2: one calm line, stream start only
         import notices
         say(notices.BUTTONS_EXPERIMENTAL.replace('{issues}', ISSUES).rstrip())
         log_only('goggles buttons: on (--goggles-buttons, bridge -b)')
@@ -1273,6 +1522,7 @@ def main():
     stream_args += options
     args = eyepiece_pc.parse_args(stream_args)
     args.play360_info = play360_info     # contract 15: the sender does not probe the file again
+    FB['play360'] = bool(getattr(args, 'play360', None))   # d1.3: the 360 player reads the keys during its stream
     state = {'n': 0}
     if probe:                            # the sender runs in this process: GGL_LATPROBE_SESSION reaches it as set
         log_only('latency probe: stops %g s after the picture, run folder %s, session %s'
@@ -1281,11 +1531,14 @@ def main():
 
     def on_stats(line):
         state['n'] += 1
-        console_status(line)
-        if state['n'] % 10 == 1:
-            log_only(line)
+        if deadman.stats_progress(line):      # t3-b: a stats line with a flat `shown` is not progress (#76)
+            _progress()
+        console_status(line, mark=False)
+        if state['n'] % 10 == 1 or not plain_stats_line(line):   # d1.3: event lines always reach the log
+            log_only(line, mark=False)
 
     def on_picture(capture, encoder, fps, stats):
+        sampler_start()                  # d1.3: foreground sampler with the stream, memory only
         say()
         say('READY: the goggles are showing your screen (%d frames on their display so far).' % stats['shown'])
         say(READY_STOP_BUTTONS if BUTTONS_FLAG in argv else READY_STOP)
@@ -1300,14 +1553,17 @@ def main():
 
     args.on_stats = on_stats
     args.on_picture = on_picture
-    args.on_goggles_log = lambda line: log_only('[goggles] ' + line)
+    args.on_goggles_log = lambda line: log_only('[goggles] ' + line, mark=not deadman.in_picture_retry())
     args.on_progress = _progress                                         # quiet steps keep the keep-alive going
     def stop_once():
         """Contract 3 stop hook; also the launcher's own finally, so quitting never depends on the
         sender calling on_stop. Does nothing when nothing of ours runs and SELinux was not written."""
         if (deploy.SESSION.get('receiver_started') or deploy.SESSION.get('selinux_wrote')
                 or deploy.SESSION.get('unrestorable')):
-            deploy.stop_receiver(adb, log=log_only, warn=say)   # RECOVERY reaches the console
+            FB['stop_open'] = True       # R2-m2 (b): a Ctrl+C inside the checked stop leaves it True
+            deploy.stop_receiver(adb, log=log_only,                    # RECOVERY reaches the console
+                                 warn=lambda text: stop_warn(deploy, text))
+            FB['stop_open'] = False
 
     args.on_stop = stop_once                                             # contract 3
     args.health_probe = lambda: deploy.read_health(adb)                  # contract 2
@@ -1315,6 +1571,23 @@ def main():
         stream_rounds(argv, adb, args, deploy, eyepiece_pc)
     finally:
         stop_once()
+        sampler_stop()                   # d1.3: after the stop, never before it
+        # web360: the browser never outlives the program (a fatal error, --once or Back after a lost connection)
+        eyepiece_pc.web360_stop(args)
+
+
+TMP_REFUSED_LATER = ('  An earlier round of this run installed the receiver and changed SELinux; this round '
+                     'added nothing.')
+
+
+def tmp_refused_text(deploy, e, rounds):
+    """d0 review m1: "this run installed nothing" only when this process installed nothing (round 1)."""
+    text = deploy.TMP_REFUSED_TEXT.format(summary=e.summary)
+    if rounds <= 1:
+        return text
+    lines = [ln for ln in text.split('\n') if 'installed nothing' not in ln and 'were not touched' not in ln]
+    lines.insert(1, TMP_REFUSED_LATER)
+    return '\n'.join(lines)
 
 
 def stream_rounds(argv, adb, args, deploy, eyepiece_pc):
@@ -1322,7 +1595,9 @@ def stream_rounds(argv, adb, args, deploy, eyepiece_pc):
     rounds = 0
     buttons = BUTTONS_FLAG in argv       # without it: bridge without -b, Back never ends the program (as 1.3.0)
     while True:
+        park_if_deadman_stopping()       # review 21 m1: no new round after dead-man fired (only --web360 sets it)
         rounds += 1
+        set_phase('setup')               # d1.3: R previews the log; a key never marks during setup
         reach_service_mode(adb, first=(rounds == 1))
         if rounds == 1:
             import device_profiles
@@ -1337,7 +1612,10 @@ def stream_rounds(argv, adb, args, deploy, eyepiece_pc):
             import notices
             raise Fatal(f'Setting up the receiver stopped for safety: {e}\n'
                         f'{notices.RECOVERY or "  Switch the goggles off and on."}') from e
+        except deploy.TmpRefused as e:               # t3-c H8: never retried (no second read set); stop_once runs
+            raise Fatal(tmp_refused_text(deploy, e, rounds)) from e
         except (RuntimeError, SystemExit) as e:
+            park_if_deadman_stopping()   # review 21 m1: no adb query after dead-man fired
             if not adb.find_goggles() and rounds < 5:
                 say('The goggles went away during setup. Starting over...')
                 time.sleep(2)
@@ -1348,10 +1626,14 @@ def stream_rounds(argv, adb, args, deploy, eyepiece_pc):
         if buttons and rounds > 1:       # the cable came back: the new bridge took the buttons again
             say('The receiver on the goggles holds the goggles buttons again (--goggles-buttons).')
         say('Receiver is running. Starting the picture...')
+        set_phase('stream')              # d1.3: a key now only marks the log (c)
+        import deadman
+        deadman.reset_stats_progress()   # t3-b r3 R1: a run that ended in RETRY does not leave RETRY to this one
         try:
-            eyepiece_pc.run(args, log=say)
+            eyepiece_pc.run(args, log=lambda text='': say(text, mark=not deadman.in_picture_retry()))
             return
         except eyepiece_pc.GogglesLost as e:
+            park_if_deadman_stopping()   # review 21 m1: no back-stop adb check after dead-man fired
             if buttons and ended_on_goggles(deploy, adb):   # contract 2: Back on the goggles = a normal stop
                 import notices
                 say()
@@ -1363,6 +1645,8 @@ def stream_rounds(argv, adb, args, deploy, eyepiece_pc):
                 return
             say('Leave this window open: the picture comes back by itself when the goggles are there again.')
             time.sleep(3)
+        except eyepiece_pc.PictureStopped as e:   # t3-b (#76): measured: the goggles stopped showing frames
+            raise Fatal(str(e))                   # no "could not encode", no reconnect, no redeploy; stop_once runs
         except eyepiece_pc.StreamError as e:
             if getattr(args, 'play360', None):     # review t5a-s5 m4: the 360 player's own failure text
                 raise Fatal('%s\n  The 360 player stopped on this PC. Try another video file, or update the graphics driver and run this program again.'
@@ -1407,6 +1691,393 @@ def _stop_bundled_adb():
         pass
 
 
+# ---------------------------------------------------------------------------------------------
+# Report a problem straight from the program (lane t3-d, d1.3; core in orchestrator/feedback.py)
+# ---------------------------------------------------------------------------------------------
+
+OFFER_ERROR = 'Something went wrong. Press R to see what a report would contain, or Enter to close.'
+OFFER_TROUBLE = ('This run had trouble (%s). Press R to see what a report would contain, or Enter to close.')
+UNCLEAN_LINE = {'unclean': 'The last run did not end cleanly.', 'trouble': 'The last run had trouble.'}
+UNCLEAN_TAIL = ' Press R now to see what a report about it would contain; nothing is sent unless you press S.'
+OFFER_KEYS = 'Keys: 1-5 tick or untick a group, N add a note or an e-mail, S send, Enter close.'
+KEYS_EARLY = 'Keys: 1-4 tick or untick a group, S send, R show it again. The program goes on meanwhile.'
+REPORT_URL = ''          # '' = feedback.ENDPOINT; tests set a local address
+FB = {'phase': 'setup', 'state': None, 'prev': None, 'keys': None, 'sampler': None, 'samples': [], 'report': None,
+      'play360': False, 'receiver_left': False, 'stop_unfinished': False, 'stop_open': False, 'adb': None,
+      'end_state': None}
+
+
+def set_phase(phase):
+    """ADV-19 B3: `setup` / `stream` / `ended`; the key thread and (d2) the goggles reads follow it."""
+    FB['phase'] = phase
+    fb = sys.modules.get('feedback')
+    if fb is not None:
+        fb.PHASE = phase
+
+
+def _console(text=''):
+    """Window only, never the run log: report summaries name group 4 values, which must not reach group 1."""
+    out = LOG['console'] or sys.stdout
+    try:
+        out.write(text + '\n')
+        out.flush()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _stdin_is_console():
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        mode = ctypes.c_uint32()
+        return bool(k.GetConsoleMode(k.GetStdHandle(-10), ctypes.byref(mode)))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _open_file(path):
+    try:
+        os.startfile(str(path))           # Notepad or the person's text viewer
+    except Exception:  # noqa: BLE001
+        _console('Open it with any text editor: %s' % path)
+
+
+class KeyReader:
+    """ADV-19 B1: keys without taking Ctrl+C away. Polls `kbhit()` every 0.1 s and calls `getwch()` only when a key
+    waits (a thread parked in `getwch` turns off processed input: Ctrl+C would arrive as '\\x03' and stop nothing).
+    A '\\x03' read anyway is handed to the main thread as KeyboardInterrupt. No thread without a console stdin."""
+    POLL_S = 0.1
+
+    def __init__(self, on_key, kb=None, interrupt=None, active=lambda: True):
+        import _thread
+        import threading
+        self.on_key, self.kb, self.active = on_key, kb, active
+        self.interrupt = interrupt or _thread.interrupt_main
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def start(self):
+        if self.kb is None:
+            if not _stdin_is_console():
+                return False
+            import msvcrt
+            self.kb = msvcrt
+        import threading
+        self.thread = threading.Thread(target=self.loop, name='shramko-keys', daemon=True)
+        self.thread.start()
+        return True
+
+    def loop(self):
+        while not self.stop_event.is_set():
+            try:
+                if not self.active() or not self.kb.kbhit():
+                    self.stop_event.wait(self.POLL_S)
+                    continue
+                ch = self.kb.getwch()
+                if ch in ('\x00', '\xe0') and self.kb.kbhit():
+                    self.kb.getwch()             # second half of an arrow or function key
+                    continue
+            except Exception:  # noqa: BLE001
+                return
+            if ch == '\x03':
+                if FB.get('phase') != 'ended':
+                    self.interrupt()
+                continue
+            try:
+                self.on_key(ch)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def stop(self, timeout=0.5):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+
+def report_build(trigger, log_path, exit_class=''):
+    """A feedback.Report on a run log; log lines only, no goggles read (d2 adds them in run() after main())."""
+    import feedback
+    rows = []
+    try:
+        import timeline
+        tl = timeline.build(feedback.read_log_lines(log_path))
+        rows = tl['intervals'] + tl['events']
+    except Exception:  # noqa: BLE001
+        pass
+    samples = list(FB['samples'] or ())
+    sampler = FB['sampler']
+    if sampler is not None and not samples:
+        samples = sampler.snapshot()
+    facts, fg = {}, []
+    if samples:
+        import foreground
+        s = foreground.summarise(samples)
+        facts = {'displayModes': s['modes'], 'gpuTempMaxC': s['gpu_temp_max_c'], 'gpuLoadMaxPct': s['gpu_load_max_pct']}
+        fg = [{'t': '' if x.get('t_s') is None else '%.0f' % x['t_s'], 'exe': x.get('exe') or '',
+               'fullscreen': x.get('fullscreen')} for x in samples]
+    es = FB.get('end_state') if exit_class != 'previous run' else None     # d2: this run's reads only
+    goggles = dict(es['goggles'], endState=es['status']) if es else None
+    bundle = feedback.collect(log_path, trigger, release=__version__, run_state=FB['state'], prev=FB['prev'], argv=sys.argv[1:],
+                              exit_class=exit_class, timeline=rows, facts=facts, foreground=fg, goggles=goggles,
+                              watchdog=es['watchdog'] if es else None)
+    return feedback.Report(bundle)
+
+
+def report_show(rep, keys=OFFER_KEYS):
+    """Every change writes a NEW preview file and opens it (ADV-19 M6); the window shows what S sends."""
+    import feedback
+    path = rep.write_preview()
+    _console()
+    for line in rep.console_lines():
+        _console(line)
+    _console('The exact text is in this file (it opens now): %s' % path)
+    _console('S sends exactly this file, SHA-256 %s' % feedback.sha256(path.read_bytes()))
+    _console(keys)
+    _open_file(path)
+
+
+def report_send(rep):
+    import feedback
+    res = feedback.send(rep.last_path, release=__version__, url=REPORT_URL or feedback.ENDPOINT,
+                        test=os.environ.get('SHRAMKO_REPORT_TEST') == '1', log=lambda s: log_only(s, mark=False))
+    _console(res.text)
+    return res
+
+
+def on_key(ch):
+    """Key thread (c): during a stream a key only marks the log; before a stream R opens the preview."""
+    if FB.get('phase') == 'stream':
+        stamp = time.strftime('%H:%M:%S')
+        log_only('user mark %s' % stamp, mark=False)          # nothing goes to the goggles; the stream is untouched
+        _console('\nNoted (user mark %s). The picture goes on; a report at the end shows this moment.' % stamp)
+        return
+    if FB.get('phase') != 'setup' or not LOG['path']:
+        return
+    c = ch.lower()
+    rep = FB['report']
+    if c == 'r':
+        prev = FB['prev']
+        rep = FB['report'] = (report_build(prev[0], prev[1], 'previous run') if prev
+                              else report_build('user', LOG['path'], 'running'))
+        report_show(rep, KEYS_EARLY)
+    elif rep is not None and c in '1234':
+        rep.toggle(int(c))
+        report_show(rep, KEYS_EARLY)
+    elif rep is not None and c == 's' and rep.last_path:
+        report_send(rep)
+        FB['report'] = None
+
+
+def feedback_start():
+    """(d), after show_start_notice: run.state, the one line about an unclean last run, old previews, the queue
+    flush in a daemon thread, the key thread. Never blocks the start, never raises."""
+    if not LOG['path']:
+        return
+    try:
+        import feedback
+        set_phase('setup')
+        rs = feedback.RunState()
+        prev = rs.previous()
+        rs.running(LOG['path'])
+        FB['state'] = rs
+        if prev:
+            FB['prev'] = prev
+            rs.mark_offered(prev[1])
+            say(UNCLEAN_LINE.get(prev[0], UNCLEAN_LINE['unclean']) + UNCLEAN_TAIL)
+        feedback.cleanup_previews()
+        feedback.queue_flush_async(release=__version__, url=REPORT_URL or feedback.ENDPOINT,
+                                   log=lambda s: log_only(s, mark=False))
+        keys = KeyReader(on_key, active=lambda: not (FB.get('phase') == 'stream' and FB['play360']))
+        if keys.start():
+            FB['keys'] = keys
+    except Exception as e:  # noqa: BLE001
+        log_only('report: start step failed: %s' % type(e).__name__, mark=False)
+
+
+def keys_stop():
+    """Before any offer or input(): the key thread ends (ADV-19 B1)."""
+    keys, FB['keys'] = FB['keys'], None
+    if keys is not None:
+        keys.stop()
+
+
+def sampler_start():
+    """Foreground sampler with the stream (its data only in memory, only into group 4 and technical G2 facts)."""
+    if not LOG['path'] or FB['sampler'] is not None:
+        return
+    try:
+        import foreground
+        FB['sampler'] = foreground.Sampler()
+        FB['sampler'].start()
+    except Exception:  # noqa: BLE001
+        FB['sampler'] = None
+
+
+def sampler_stop():
+    s = FB['sampler']
+    if s is not None:
+        FB['samples'] = s.snapshot()
+        s.stop()
+
+
+def stop_warn(deploy, text):
+    """The stop's console warnings. R20-D1: 'the receiver did not end' in a report comes only from this run's own
+    stop verdict (the exact BRIDGE_LEFT / BUTTONS_HELD text the stop passes here), never from a text match."""
+    if text in (deploy.BRIDGE_LEFT, deploy.BUTTONS_HELD):
+        FB['receiver_left'] = True
+    elif _is_recovery(text):              # R2-m2 (a): a RECOVERY line from the stop: the stop did not finish
+        FB['stop_unfinished'] = True
+    say(text)
+
+
+def _is_recovery(text):
+    """True for a line built by deploy's `_recovery` (text + the RECOVERY steps)."""
+    try:
+        import notices
+        tail = notices.RECOVERY or 'Power the goggles off and on.'
+    except Exception:  # noqa: BLE001
+        tail = 'Power the goggles off and on.'
+    return isinstance(text, str) and text.rstrip().endswith(tail.rstrip())
+
+
+def stop_trouble():
+    """run.state reasons from this run's own stop (R20-D1, R2-m2), before any log parsing."""
+    out = ['receiver'] if FB.get('receiver_left') else []
+    if FB.get('stop_unfinished') or FB.get('stop_open'):
+        out.append('stop')
+    return out
+
+
+def trouble_reasons(log_path):
+    """(b): restarts over 3 in 10 min, a lost connection with a reconnect, a failed step-down, `picture stopped`,
+    a receiver that did not end. R20-D1: a reason about the goggles' state comes only from this run's own stop
+    verdict (FB['receiver_left']); log lines are matched by the start of a sender/launcher event line, never by a
+    phrase that a notice, a help text, a path or a quoted earlier log can also contain."""
+    try:
+        import feedback
+        import timeline
+        lines = feedback.read_log_lines(log_path)
+        tl = timeline.build(lines)
+    except Exception:  # noqa: BLE001
+        return ['the receiver did not end'] if FB.get('receiver_left') else []
+    out = []
+    kinds = tl['summary']['events_by_kind']
+    if kinds.get('picture_stopped'):
+        out.append('the picture stopped')
+    times = sorted(e['t_s'] for e in tl['events'] if e['kind'] in ('restart', 'capture_restart'))
+    if any(times[k + 3] - times[k] <= 600 for k in range(len(times) - 3)):
+        out.append('%d restarts' % len(times))
+    lost = [k for k, ln in enumerate(lines) if ln.startswith('The connection to the goggles ended')]
+    if lost and any(ln.startswith('Receiver is running') for ln in lines[lost[0]:]):
+        out.append('the connection was lost')
+    if any(ln.lstrip().startswith('autotune step-down failed') for ln in lines):
+        out.append('a step-down failed')
+    if FB.get('receiver_left'):
+        out.append('the receiver did not end')
+    if FB.get('stop_unfinished') or FB.get('stop_open'):
+        out.append('the stop did not finish')      # R2-m2: neutral, never "the receiver did not end"
+    return out
+
+
+def feedback_end(code, trouble):
+    rs = FB['state']
+    if rs is None:
+        return
+    if code or trouble:
+        rs.trouble(LOG['path'])
+    else:
+        rs.clean()
+
+
+def _offer_key():
+    if _stdin_is_console():
+        import msvcrt
+        ch = msvcrt.getwch()
+        if ch in ('\x00', '\xe0'):
+            msvcrt.getwch()
+            return ''
+        return ch
+    return (input() or '\r')[:1]
+
+
+READS_LINE = "Reading the goggles' end state for the report (read-only, at most 30 s)..."
+
+
+def goggles_end_state():
+    """d2: the read-only end-state reads, only when an offer follows (an error exit or a run with trouble).
+    run.state and the stop's lines are final before this; a refusal, a hang or a Ctrl+C here changes neither,
+    it only leaves group 3 without the reads. Only the status word reaches the run log, never a read's text."""
+    adb = FB.get('adb')
+    if adb is None:
+        return
+    import feedback
+    try:
+        es = feedback.end_state(adb, on_begin=lambda: _console(READS_LINE))
+    except KeyboardInterrupt:
+        log_only('report: goggles reads stopped by Ctrl+C', mark=False)
+        return
+    except Exception as e:  # noqa: BLE001
+        log_only('report: goggles reads failed: %s' % type(e).__name__, mark=False)
+        return
+    FB['end_state'] = es
+    log_only('report: goggles end state %s (%d reads)' % (es['status'], len(es['sent'])), mark=False)
+
+
+def report_offer(trigger, line, exit_class):
+    """(a), (b): after main() returned, so after stop_once and its verdict lines (ADV-19 B3). Waits for a key.
+    True when the person closed it (a key, Ctrl+C, S), False when the offer itself failed."""
+    say(line)
+    rep = None
+    while True:
+        try:
+            c = _offer_key().lower()
+        except (EOFError, KeyboardInterrupt):
+            return True
+        if c in ('\r', '\n', '\x03', '\x1b'):
+            return True
+        try:
+            if c == 'r':
+                rep = rep or report_build(trigger, LOG['path'], exit_class)
+                report_show(rep)
+            elif rep is not None and c in '12345':
+                rep.toggle(int(c))
+                report_show(rep)
+            elif rep is not None and c == 'n':
+                note = input('Note (one line, Enter to skip): ')
+                contact = input('E-mail for an answer (Enter to skip): ')
+                rep.set_note(note, contact)
+                report_show(rep)
+            elif rep is not None and c == 's' and rep.last_path:
+                report_send(rep)
+                return True
+        except (EOFError, KeyboardInterrupt):
+            return True
+        except Exception as e:  # noqa: BLE001
+            log_only('report: %s' % type(e).__name__, mark=False)
+            return False            # R20-R2: not closed by the person; the caller still waits for a key
+
+
+N3_OFFER = ('The N3 report is saved on this PC. Press R to see what a report to us would contain (nothing is sent '
+            'unless you press S), or Enter to close.')
+
+
+def n3_report_mode():
+    """--experimental-n3-report (lane n3-a): identity from the USB list, consent, then only the read-only whitelist
+    of orchestrator/n3_report.py over an adb connection that already exists. Then the t3-d offer, off unless R/S."""
+    import n3_report
+
+    def make_adb():
+        import deploy_goggles3 as deploy
+        return deploy.Adb(deploy.find_adb())
+
+    rc, path = n3_report.run(n3_report.usb_devices(), make_adb, input, say, __version__)
+    if path and LOG['path'] and _stdin_is_console():
+        report_offer('user', N3_OFFER, 'n3 report')
+    return rc
+
+
 def run():
     code = 0
     try:
@@ -1427,7 +2098,34 @@ def run():
         import traceback
         log_only(traceback.format_exc())
         say('\nUnexpected problem: %s' % e)
+    # R20-S1: main() returned, so the goggles are stopped. A second Ctrl+C from here never escapes run(), and
+    # run.state is final (from the stop's own verdict) before any log parsing; no step waits longer than before.
+    for step in (keys_stop,                # d1.3: the key thread ends before any offer or input()
+                 lambda: set_phase('ended'),
+                 lambda: feedback_end(code, stop_trouble())):
+        try:
+            step()
+        except KeyboardInterrupt:
+            pass
+    try:
+        _run_end(code)
+    except KeyboardInterrupt:
+        pass
+    return code
+
+
+def _run_end(code):
+    """run() after main() and the final run.state: the bundled adb, (b) reasons, the offers. The caller absorbs a
+    second Ctrl+C here (R20-S1)."""
+    trouble = trouble_reasons(LOG['path']) if LOG['path'] and FB['state'] is not None else []
+    if trouble and not code:
+        feedback_end(code, trouble)
+    offer = (LOG['path'] and FB['state'] is not None and sys.argv[1:2] != ['--bind-winusb']
+             and _stdin_is_console())
+    if offer and (code or trouble) and code != SECOND_COPY_RC:
+        goggles_end_state()          # d2: main thread, after main() returned, BEFORE _stop_bundled_adb (ADV-19 B3)
     _stop_bundled_adb()
+    closed = False
     if code == SECOND_COPY_RC and sys.argv[1:2] != ['--bind-winusb']:
         # contract 5: nothing went wrong here; no report hint, nothing to press; an own window closes by itself
         if _owns_console():
@@ -1438,13 +2136,17 @@ def run():
     elif code and sys.argv[1:2] != ['--bind-winusb']:
         if LOG['path']:
             say('\nA report of this run was saved here:\n  %s' % LOG['path'])
-            say('If it keeps happening, send that file to us: %s' % ISSUES)
-        if _owns_console():
+            if offer:
+                closed = report_offer('error', OFFER_ERROR, 'error')   # (a): Enter closes; replaces the line below
+            else:
+                say('If it keeps happening, send that file to us: %s' % ISSUES)
+        if _owns_console() and not closed:      # R20-R2: never closes without a key, whatever the offer did
             try:
                 input('\nPress Enter to close this window...')
             except (EOFError, KeyboardInterrupt):
                 pass
-    return code
+    elif trouble and offer:
+        report_offer('trouble', OFFER_TROUBLE % ', '.join(trouble), 'stopped')    # (b)
 
 
 if __name__ == '__main__':

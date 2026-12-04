@@ -92,3 +92,14 @@ def test_vr360_player_is_always_listed(tmp_path):
     for f in sorted((ROOT / 'eyepiece-pc' / 'vr360').glob('*.py')):
         if f.stem not in ('__init__', 'clipgen', 'trace'):    # clipgen, trace: test and dev tools only
             assert 'vr360.' + f.stem in listed, f.stem
+
+
+def test_web360_is_always_listed(tmp_path):
+    # web360: lane t3-a stage 4; the import walk above sees the package, not its relative imports
+    listed = set(_spec_hiddenimports(tmp_path))
+    reached, _ = _reached()
+    assert {'web360.session', 'web360.browser'} <= set(reached)
+    assert 'web360' in listed
+    for f in sorted((ROOT / 'eyepiece-pc' / 'web360').glob('*.py')):
+        if f.stem != '__init__':
+            assert 'web360.' + f.stem in listed, f.stem

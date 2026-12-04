@@ -144,7 +144,9 @@ def test_exception_in_the_read_is_unknown():
 
 def test_no_pid_file_is_unknown():
     adb = vendor_adb()
-    adb.watchdog_fails = True              # the watchdog never started: no pid file
+    # fix-tmp-order round 3: a watchdog that never starts now stops deploy before this read (SELinux set back,
+    # tests/test_fix_tmp_order_r3.py); here it started and its pid file is gone by the time of the read
+    adb.wd_cgroup = 'cg_nopid\n'
     lines, warns = deploy(adb)
     assert dg.SESSION['wd_cgroup'] == 'unknown'
     assert any('no pid file' in ln for ln in lines)

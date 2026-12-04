@@ -77,7 +77,8 @@ def _assert_no_copy(cmd):
     assert 'hwdownload' not in g and 'hwupload' not in g, g
     assert 'bicubic' not in g and 'scale=' not in g.replace('_d3d11=', ''), 'CPU scale on the GPU path: %r' % g
     assert 'pad=' not in g, 'CPU pad on the GPU path: %r' % g
-    assert g.endswith('w=1920:h=1080:format=nv12[v]') or 'w=1920:h=1080:format=nv12:' in g, g
+    assert (g.endswith('w=1920:h=1080:format=nv12[v]') or 'w=1920:h=1080:format=nv12:' in g
+            or g.endswith('width=1920:height=1080:format=nv12[v]')), g
     return g
 
 
@@ -97,7 +98,7 @@ def test_intel_owner_zero_copy():
 def test_nvidia_owner_zero_copy():
     cmd = _gpu('h264_nvenc')
     g = _assert_no_copy(cmd)
-    assert g.endswith(',scale_d3d11=w=1920:h=1080:format=nv12[v]'), g
+    assert g.endswith(',scale_d3d11=width=1920:height=1080:format=nv12[v]'), g
     assert 'derive_device=cuda' not in g, 'FFmpeg 7.1 cannot derive CUDA from D3D11 (ENOSYS)'
     i = cmd.index('-c:v')
     assert cmd[i + 1:i + 5] == ['h264_nvenc', '-preset', 'p1', '-tune'] and cmd[i + 5] == 'ull'
@@ -110,7 +111,7 @@ def test_nvidia_owner_zero_copy():
 def test_amd_owner_zero_copy():
     cmd = _gpu('h264_amf')
     g = _assert_no_copy(cmd)
-    assert g.endswith(',scale_d3d11=w=1920:h=1080:format=nv12[v]'), g
+    assert g.endswith(',scale_d3d11=width=1920:height=1080:format=nv12[v]'), g
     assert cmd[cmd.index('-usage') + 1] == 'ultralowlatency' and '-low_power' not in cmd
 
 
@@ -142,8 +143,8 @@ def test_working_pipelines_takes_the_gpu_path_first(monkeypatch):
     got = list(ep_pc.working_pipelines('ffmpeg', 'desktop', 0, log=lambda m: None, gpu_paths=gpu))
     assert got == [('ddagrab', 'h264_nvenc'), ('ddagrab', 'h264_qsv')]
     assert gpu == {'h264_qsv'}
-    assert calls == [('ddagrab', 'h264_nvenc', True), ('ddagrab', 'h264_nvenc', False),
-                     ('ddagrab', 'h264_qsv', True)]
+    # review B r2 N1: outside --web360 the nvenc GPU path is not probed at all (1.4.0's probe always failed)
+    assert calls == [('ddagrab', 'h264_nvenc', False), ('ddagrab', 'h264_qsv', True)]
 
 
 def test_stand_in_probe_is_never_asked_for_the_gpu_path(monkeypatch):
@@ -193,8 +194,34 @@ def test_owner_scale_downloads_only_1080p_nv12():
 def test_owner_scale_nvidia_amd_owner_and_fallbacks():
     for owner in ('nvidia', 'amd'):
         g = _graph(_owner(owner, encoder='libx264'))
-        assert g.endswith(',scale_d3d11=w=1920:h=1080:format=nv12,hwdownload,format=nv12[v]'), g
+        assert g.endswith(',scale_d3d11=width=1920:height=1080:format=nv12,hwdownload,format=nv12[v]'), g
         assert 'bgra' not in g
     assert 'hwdownload,format=bgra,crop' in _graph(_owner('intel', zoom=2.0)), 'zoom keeps the copy path'
     assert '-filter_complex' not in _owner('intel', capture='gdigrab')
     assert 'bgra' in _graph(_owner('bogus')), 'unknown owner = copy path'
+
+
+def _scale_d3d11_options(cmd):
+    import re
+    return [set(k.split('=')[0] for k in m.split(':'))
+            for m in re.findall(r'scale_d3d11=([^,\[]*)', _graph(cmd))]
+
+
+def test_scale_d3d11_uses_the_filter_option_names():
+    """Stage L0: ffmpeg 9.1 names the options `width`/`height`; `w=` made every NVIDIA no-copy and owner
+    probe fail with "Error applying option 'w' to filter 'scale_d3d11': Option not found"."""
+    known = {'width', 'height', 'format'}
+    cmds = [_gpu('h264_nvenc'), _gpu('h264_amf'), _owner('nvidia', encoder='libx264'),
+            _owner('amd', encoder='libx264')]
+    for cmd in cmds:
+        opts = _scale_d3d11_options(cmd)
+        assert opts and all(o <= known for o in opts), (opts, _graph(cmd))
+    ff = os.environ.get('SHRAMKO_FFMPEG') or os.path.join(
+        ROOT, 'installer-out', 'dist', 'ShramkoGogglesLink', '_internal', 'ffmpeg.exe')
+    if os.path.isfile(ff):
+        import subprocess
+        out = subprocess.run([ff, '-hide_banner', '-h', 'filter=scale_d3d11'], capture_output=True,
+                             text=True, timeout=20).stdout
+        if 'scale_d3d11 AVOptions' in out:     # an ffmpeg without the filter: the probe falls back anyway
+            for name in known:
+                assert '\n   %s ' % name in out, (name, out)

@@ -37,14 +37,18 @@ hiddenimports = ['_paths', 'goggles_usb', 'deploy_goggles3', 'duml', 'eyepiece_p
 # Imported inside functions (T1/T2): without them the built file says "autotune not available" and the
 # one-copy guard, notices and device profiles depend on PyInstaller's guess. tests/test_spec_hiddenimports.py
 # checks that every in-repo module the launcher can reach is listed here.
-hiddenimports += ['device_profiles', 'instance_guard', 'notices',                    # orchestrator
+hiddenimports += ['device_profiles', 'instance_guard', 'notices', 'bridge_goggles2', 'n3_report',  # orchestrator
                   'autotune', 'gpu_probe', 'settings', 'capture_base', 'capture_win',  # eyepiece-pc (t2-a, t2-b)
                   'latency', 'health', 'flvdemux',
                   'latprobe', 'analyze', 'marker', 'clockfit', '_lp_paths',
                   'fake_receiver']                                                      # tools/latprobe (t2-c, --tune-full)
+hiddenimports += ['feedback', 'foreground', 'timeline']   # t3-d: report a problem (orchestrator, eyepiece-pc)
 # t5-a's 360 player (contract 15): the sender imports vr360.backend; the player and its parts load with --play360
 hiddenimports += ['vr360', 'vr360.backend', 'vr360.player', 'vr360.decode', 'vr360.gl_view', 'vr360.view_math',
                   'vr360.audio_win', 'vr360.pose_predict']
+# web360: lane t3-a stage 4; the sender imports web360.session and web360.browser with --web360
+hiddenimports += ['web360', 'web360.session', 'web360.sites', 'web360.proof', 'web360.browser', 'web360.cdp_ws',
+                  'web360.display', 'web360.posestep', 'web360.predict']
 hiddenimports += collect_submodules('usb')
 # moderngl picks its GL context backend (glcontext.wgl) by name at run time: collect both packages whole.
 # Build environment: pip install moderngl (brings glcontext); licences in packaging/licenses/ (MIT).
@@ -54,6 +58,33 @@ _gl_missing = [n for n in ('moderngl', 'moderngl.mgl', 'glcontext', 'glcontext.w
 if _gl_missing:
     raise SystemExit('build stopped: %s not collected; run "pip install moderngl" in the build Python'
                      % ', '.join(_gl_missing))
+
+# --- goggles-bridge (begin) ---
+# The --experimental-bridge path (Goggles 2 / Integra) runs goggles-bridge (GPL-3.0, unmodified) from the bundle.
+# Source: SHRAMKO_GOGGLES_BRIDGE, else _upstream/goggles-bridge filled by scripts\fetch_upstreams.ps1 at the pin.
+# bridge_goggles2.bundle_datas runs the loader's own check (verified_sources against
+# orchestrator/goggles_bridge.sha256): a changed, missing or extra file stops the build. Only the files the
+# manifest lists go in (with the manifest), under goggles-bridge/; their imports become hidden imports
+# (PyInstaller does not read data files), those the build Python cannot find (macOS-only, the GUI) left out.
+import importlib.util
+import sys
+sys.path.insert(0, os.path.join(ROOT, 'orchestrator'))
+import bridge_goggles2 as _bridge
+try:
+    BRIDGE_DATAS, _bridge_imports = _bridge.bundle_datas(os.environ.get(_bridge.UPSTREAM_ENV) or None)
+except _bridge.BridgeError as _e:
+    raise SystemExit('build stopped: %s' % _e)
+
+
+def _importable(name):
+    try:
+        return importlib.util.find_spec(name.split('.')[0]) is not None and importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
+hiddenimports += [n for n in _bridge_imports if _importable(n)]
+# --- goggles-bridge (end) ---
 
 a = Analysis(
     [os.path.join(ROOT, 'shramko_goggles_link.py')],
@@ -66,7 +97,7 @@ a = Analysis(
         (os.path.join(ADB_DIR, 'AdbWinUsbApi.dll'), '.'),
     ],
     datas=[(os.path.join(ROOT, 'goggles-mods', 'dist'), 'goggles-mods/dist'),
-           (os.path.join(ROOT, 'packaging', 'licenses'), 'licenses')],
+           (os.path.join(ROOT, 'packaging', 'licenses'), 'licenses')] + BRIDGE_DATAS,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

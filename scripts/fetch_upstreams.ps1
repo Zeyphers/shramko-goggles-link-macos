@@ -6,7 +6,7 @@ $dest = Join-Path $root '_upstream'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
 $repos = @(
-    @{ name = 'goggles-bridge'; url = 'https://github.com/Ammaar-Alam/goggles-bridge.git'; commit = 'b307f4d08f3c361a5b823094d487328dd7d08738'; pr = $null },
+    @{ name = 'goggles-bridge'; url = 'https://github.com/Ammaar-Alam/goggles-bridge.git'; commit = 'f15306426c0ba063daec9acf4dfdcf4538f5be69'; pr = $null },
     @{ name = 'toolya';         url = 'https://github.com/grom-labs/toolya.git';          commit = '62ad6ab50431ee711fc8c3356bfe6cfcd58458cf'; pr = $null },
     @{ name = 'natartos';       url = 'https://github.com/grom-labs/natartos.git';        commit = 'f51ba1de3c288e4bd931928750f281b464577c9e'; pr = '5' }
 )

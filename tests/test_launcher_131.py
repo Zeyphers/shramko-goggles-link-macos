@@ -73,6 +73,9 @@ def rig(monkeypatch, tmp_path):
     deadman = types.ModuleType('deadman')
     deadman.install = rec('deadman.install')
     deadman.session_active = lambda *a: False
+    deadman.reset_stats_progress = lambda: None          # t3-d d0 (R-b1 part 2): called before every sender run
+    deadman.in_picture_retry = lambda: False
+    deadman.stats_progress = lambda line: True
     monkeypatch.setitem(sys.modules, 'deadman', deadman)
 
     answers = []                           # what acquire() returns, in order; empty = another copy (None)

@@ -160,19 +160,25 @@ def test_source_feeds_an_encoder_ffmpeg():
 
 
 @need_ffmpeg
-def test_loopback_stream_with_world(tmp_path):
-    """The real sender with --world into selftest's fake receiver: frames arrive and decode as 1080p."""
+@pytest.mark.parametrize('extra', [[], ['--framing', 'flv', '--x264-threads', '6']], ids=['annexb', 'flv-sliced'])
+def test_loopback_stream_with_world(tmp_path, monkeypatch, extra):
+    """The real sender with --world into selftest's fake receiver: frames arrive and decode as 1080p. The
+    second case is the Mac default (FLV, sliced x264, which --world swaps to superfast)."""
     import eyepiece_pc
     import selftest
+    commands, real = [], eyepiece_pc.encoder_command
+    monkeypatch.setattr(eyepiece_pc, 'encoder_command', lambda *a, **k: commands.append(real(*a, **k)) or commands[-1])
     out = tmp_path / 'world.h264'
     rx = selftest.FakeReceiver(out)
     rx.start()
     args = eyepiece_pc.parse_args(['--world', '--world-curve', '0.3', '--host', '127.0.0.1', '--port', str(rx.port),
                                    '--source', 'test', '--fps', '50', '--mbit', '20', '--frames', '100',
-                                   '--encoder', 'libx264', '--opentrack-port', '0', '--quiet'])
+                                   '--encoder', 'libx264', '--opentrack-port', '0', '--quiet'] + extra)
     args.on_stats, args.on_goggles_log, args.on_picture = (lambda *_: None), None, (lambda *_: None)
     stats = eyepiece_pc.run(args)
     assert args.plan is None                      # --world keeps its own numbers, no autotune plan
+    sliced = [c for c in commands if 'superfast' in c and 'flv' in c]
+    assert bool(sliced) == bool(extra), commands
     rx.join(timeout=10)
     pr = selftest.probe(FFMPEG, out)
     assert rx.result['video'] == stats['sent'] >= 95

@@ -173,7 +173,10 @@ class FrameJoin:
                 if tc is not None:
                     tot.append(fit.to_pc(sh) - tc)
         self._send_push = [fit.to_pc(sh) - ts for ts, _c, _r, sh in self.joined] if fit is not None else []
+        a = [ts - tc for ts, tc, _r, _s in self.joined if tc is not None]     # one PC clock: no fit needed
         return {
+            'lat_a_p95_ms': _ms(pct(a, 95)),                    # capture -> send (web360 status `cap->send`)
+            'lat_send_push_p95_ms': _ms(pct(self._send_push, 95)),
             'lat_b_p95_ms': _ms(pct(b, 95)),
             'lat_c_p95_ms': _ms(pct(c, 95)),
             'lat_total_p95_ms': _ms(pct(tot, 95)),

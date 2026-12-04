@@ -45,7 +45,7 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(builtins, 'input', lambda *a, **k: (_ for _ in ()).throw(AssertionError('input()')))
     for name in ('start_log', 'environment_report', 'quick_edit_off', 'update_check_at_start'):
         monkeypatch.setattr(sl, name, lambda *a, **k: '')
-    monkeypatch.setattr(sl, 'log_only', logged.append)
+    monkeypatch.setattr(sl, 'log_only', lambda text, mark=True: logged.append(text))   # t3-d d0: mark keyword
     monkeypatch.setattr(sl, 'say', lambda text='': out.append(text))
     monkeypatch.setitem(sl.LOG, 'console', io.StringIO())
 
@@ -79,6 +79,9 @@ def rig(monkeypatch, tmp_path):
     deadman.install = rec('deadman.install')
     deadman.session_active = lambda *a: False
     deadman.progress = lambda: None
+    deadman.reset_stats_progress = lambda: None          # t3-d d0 (R-b1 part 2): called before every sender run
+    deadman.in_picture_retry = lambda: False
+    deadman.stats_progress = lambda line: True
     monkeypatch.setitem(sys.modules, 'deadman', deadman)
 
     def parse(argv=None):

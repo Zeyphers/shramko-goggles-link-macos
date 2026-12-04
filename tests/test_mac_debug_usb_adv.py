@@ -109,3 +109,36 @@ def test_failed_identity_write_is_not_followed_by_a_handshake(monkeypatch):
     dev = Answering('', BULK_ONLY, [], fail_write=True)
     _run(monkeypatch, [[dev]])
     assert dev.attempts == 1 and dev.sent == []
+
+
+ADB_IFACE = (5, (0xFF, 0x42, 0x01), [0x06, 0x87])          # Android ADB interface: Goggles.adb_mode = True
+
+
+def test_goggles_3_in_adb_mode_gets_no_handshake(monkeypatch, capsys):
+    """t3-e item 3: ADB already on -> nothing is written (before the fix it got the handshake)."""
+    g3 = FakeDevice('Goggles3-FAKE', BULK_ONLY + [ADB_IFACE])
+    _run(monkeypatch, [[g3]])
+    assert g3.sent == []
+    assert 'ADB is already on' in capsys.readouterr().out
+
+
+def test_unknown_device_in_adb_mode_gets_not_even_the_identity_request(monkeypatch):
+    dev = Answering('', BULK_ONLY + [ADB_IFACE], [b'\x00E3T ZV902\x00'])
+    _run(monkeypatch, [[dev]])
+    assert dev.attempts == 0 and dev.sent == []
+
+
+def test_device_with_no_duml_link_says_nothing_will_be_sent(monkeypatch, capsys):
+    """Empty g.links: the 'none' branch, not an empty list (hasattr(g, 'links') was always true)."""
+    g3 = FakeDevice('Goggles3-FAKE', [(3, (0xFF, 0x43, 1), [0x03, 0x84])])
+    _run(monkeypatch, [[g3]])
+    out = capsys.readouterr().out
+    assert g3.sent == []
+    assert 'links the code will try: none - nothing will be sent' in out
+
+
+def test_goggles_3_in_stock_mode_bytes_unchanged(monkeypatch):
+    """Positive control: stock Goggles 3 gets exactly the first three handshake packets, as before."""
+    g3 = FakeDevice('Goggles3-FAKE', BULK_ONLY)
+    _run(monkeypatch, [[g3]])
+    assert g3.sent == HANDSHAKE

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only USB debug for the Mac port: shows the interfaces/endpoints of each DJI device and the one
-Goggles.open() picked, and tries the DUML handshake on every Goggles 3 link, printing errors instead of hiding them. Other models get no handshake.
+Goggles.open() picked, and tries the DUML handshake on every Goggles 3 link, printing errors instead of hiding them. Other models get no handshake;
+a device already in ADB mode gets nothing.
 Changes nothing on the goggles."""
 import sys, time, traceback
 from pathlib import Path
@@ -44,10 +45,13 @@ for dev in devices:
 g = goggles_usb.Goggles.open()
 print('\npicked by Goggles.open():', name_and_place(g.links[0].dev) if g.links else
       'a device with no DUML link - nothing will be sent')
-print('links the code will try:', [(l.iface, hex(l.ep_out), hex(l.ep_in)) for l in g.links] if hasattr(g, 'links') else '?')
+print('links the code will try:', [(l.iface, hex(l.ep_out), hex(l.ep_in)) for l in g.links] if g.links else
+      'none - nothing will be sent')
 plan = duml.enable_plan()
 print('expect bytes:', plan['expect'])
-for link in g._each_open_link():
+if g.adb_mode:                          # ADB is already on (Android interface present): like detect(), send nothing
+    print('\nADB is already on (Android interface present) - no handshake sent')
+for link in ([] if g.adb_mode else g._each_open_link()):
     print('\n== link', link.label)
     try:
         g._drain(link)

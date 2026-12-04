@@ -65,6 +65,11 @@ busybox)
             exit 1
         fi
         [ -f "$S/stuck" ] && exit 0
+        # fix-tmp-order A2: what the folder held when enforcing came back (closed to the root shell from then on)
+        if [ "$4" = 0x01 ]; then
+            cat "$ROOT/tmp/natartos_watchdog.state" > "$S/state_at_enforcing" 2>/dev/null
+            ls "$ROOT/tmp" > "$S/tmp_at_enforcing"
+        fi
         echo "$4" > "$S/byte"
         [ "$4" = 0x01 ] && echo 0x01000100 > "$S/word"
         exit 0;;
@@ -120,7 +125,7 @@ class Goggles:
         self.sim, self.tmp, self.proc, self.bin = (self.root / d for d in ('sim', 'tmp', 'proc', 'bin'))
         for d in (self.sim, self.tmp, self.proc / 'net', self.bin):
             d.mkdir(parents=True, exist_ok=True)
-        for name in ('sleep', 'pidof', 'getprop', 'start', 'mount', 'kill', 'busybox'):
+        for name in ('sleep', 'pidof', 'getprop', 'start', 'mount', 'kill', 'busybox', 'chmod'):
             p = self.bin / name
             p.write_bytes(STUB.encode())
             p.chmod(0o755)

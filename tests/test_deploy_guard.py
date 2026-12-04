@@ -166,6 +166,27 @@ def test_scan_report_never_writes():
     assert rep[f'read_0x{KNOWN_ADDR:X}'] == '0x01000100'
 
 
+def test_scan_report_sends_the_h8_set_and_nothing_else_new():
+    """T8 (lane t3-c S1-f): --scan-report also reads the H8 set, same caps; no other new command, no write."""
+    adb = known(ENFORCING)
+    adb.handlers.append((r'cat /proc/iomem', lambda m: '01400000-017fffff : Kernel data\n'))
+    adb.handlers.append((r'^pidof adbd 2>&1$', lambda m: '77\n'))
+    adb.dump = dump_with([KNOWN_ADDR - 0x1400000])
+    timeouts = []
+    shell = adb.shell
+    adb.shell = lambda cmd, check=False, timeout=60: timeouts.append((cmd, timeout)) or shell(cmd, check, timeout)
+    lines = []
+    rep = dg.scan_report(adb, log=lines.append)
+    h8 = [f'{c} 2>&1' for c in dg.H8_READS] + ['cat /proc/77/attr/current 2>&1']
+    first = adb.calls.index(h8[0])
+    assert adb.calls[first:] == h8                       # the set, in order, and nothing after it
+    assert all(t <= dg.H8_TIMEOUT_S for c, t in timeouts if c in h8)
+    assert not any(c.endswith('2>&1') for c in adb.calls[:first])   # before it: the old scan only
+    assert adb.devmem_writes() == []
+    log = '\n'.join(lines)
+    assert dg.H8_HEADER in log and f'firmware {KNOWN_FW}' in rep['h8'] and 'summary: ' in log
+
+
 # -- stage 5: verity, model, space gate before remount (device-safety rule 5) ---------------------
 
 VENDOR_OK = '/dev/block/by-name/vendor on /vendor type ext4 (ro,seclabel,relatime)\n'
@@ -365,6 +386,7 @@ def test_uninstall_exact_command_list(monkeypatch):
         'getprop ro.product.device',                                    # model_gate: first command
         'mount', 'getprop ro.product.device', 'df -k /vendor',          # vendor_gate(adb, 0)
         wd_state, dg.WD_STOP,                                           # take_guard: no old watchdog runs; end
+        dg.TMP_PROBE,                                                   # fix-tmp-order: read-only probe
         wd_state,                                                       # not 'blocked' (rule B, round 6: after)
         'rm -f ' + dg.WD_RESTORE, next(c for c in calls if 'setsid sh ' + dg.WD_REMOTE in c),
         wd_state,                                                       # ... this session's watchdog watches
@@ -666,7 +688,9 @@ def launcher(monkeypatch, adb, stream):
 
     import shramko_goggles_link as sl
     monkeypatch.setattr(sys, 'argv', ['shramko_goggles_link.py', '--once'])
-    for name in ('start_log', 'show_start_notice', 'reach_service_mode', '_stop_bundled_adb'):
+    # lead 22: update_check_at_start too: its real thread GETs the feed after 0-30 s and outlived the test
+    for name in ('start_log', 'show_start_notice', 'update_check_at_start', 'reach_service_mode',
+                 '_stop_bundled_adb'):
         monkeypatch.setattr(sl, name, lambda *a, **k: None)
     monkeypatch.setattr(sl, 'environment_report', lambda: '')
     monkeypatch.setattr(sl, '_owns_console', lambda: False)

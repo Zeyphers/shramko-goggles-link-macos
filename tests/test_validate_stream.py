@@ -8,6 +8,9 @@ import io
 import os
 import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'macos-native'))
 
@@ -178,6 +181,56 @@ class SglfRecords(unittest.TestCase):
 
     def test_adjacent_keyframes_allowed_with_flag(self):
         self.assertEqual(len(check(sglf(KEY_AU, 1) + sglf(KEY_AU, 1), allow=True)), 2)
+
+    def test_empty_nal_and_misplaced_parameter_sets_fail(self):
+        prefix = sglf(KEY_AU, 1) + sglf(P_AU, 0)
+        _, aud, sps, pps, idr = KEY_AU.split(START)
+        misplaced = START + START.join((aud, idr, sps, pps))
+        for message, record in (
+            ('empty NAL unit', sglf(P_AU + START, 0)),
+            ('keyframe must start with AUD, SPS, PPS', sglf(misplaced, 1)),
+        ):
+            with self.subTest(message), self.assertRaisesRegex(SystemExit, f'record 2 at byte {len(prefix)}.*{message}'):
+                check(prefix + record)
+
+
+class SglfCommandLine(unittest.TestCase):
+    """Exercise --sglf through argument parsing, with the downstream checks stubbed."""
+
+    def run_sglf(self, data, frames):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'input.sglf'
+            path.write_bytes(data)
+            with patch.object(sys, 'argv', ['validate.py', str(path), str(frames), '--sglf']):
+                validate.main()
+
+    def test_record_count_mismatch_stops_before_stream_validation(self):
+        data = sglf(KEY_AU, 1) + sglf(P_AU, 0)
+        for expected in (1, 3):
+            with (
+                self.subTest(expected=expected),
+                contextlib.redirect_stdout(io.StringIO()),
+                patch.object(validate, 'validate_stream') as downstream,
+            ):
+                with self.assertRaisesRegex(SystemExit, f'2 SGLF records, expected {expected}'):
+                    self.run_sglf(data, expected)
+                downstream.assert_not_called()
+
+    def test_equal_and_backward_times_reach_stream_validation(self):
+        data = sglf(KEY_AU, 1, 1000) + sglf(P_AU, 0, 11000) + sglf(KEY_AU, 1, 11000) + sglf(P_AU, 0, 6000)
+        output = io.StringIO()
+
+        def check_unwrapped_stream(args, stream):
+            self.assertEqual(Path(stream).read_bytes(), (KEY_AU + P_AU) * 2)
+
+        with (
+            contextlib.redirect_stdout(output),
+            patch.object(validate, 'validate_stream', side_effect=check_unwrapped_stream) as downstream,
+        ):
+            self.run_sglf(data, 4)
+        downstream.assert_called_once()
+        self.assertIn('1 equal and 1 backward steps', output.getvalue())
+        self.assertIn('first backward step at record 3', output.getvalue())
 
 
 if __name__ == '__main__':

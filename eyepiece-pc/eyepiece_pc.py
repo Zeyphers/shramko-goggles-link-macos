@@ -31,13 +31,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'orchestrator'))
 import ep_protocol as ep  # noqa: E402
-from annexb import AccessUnitSplitter, PtsClock, is_idr, strip_filler  # noqa: E402
+from annexb import SIZE_FORMAT, AccessUnitSplitter, PtsClock, SizeLines, is_idr, strip_filler  # noqa: E402
 from flvdemux import FlvDemuxer  # noqa: E402
 import latency  # noqa: E402
 from capture_base import ProbeContext  # noqa: E402
@@ -45,6 +45,9 @@ from capture_win import WindowsBackend  # noqa: E402
 from vr360.backend import PIPE360, RENDER_CLOCK, Pipe360Backend, RenderPts  # noqa: E402  (contract 15)
 
 FOV360_MIN, FOV360_MAX = 30.0, 110.0   # as vr360.player FOV_MIN/FOV_MAX (that module loads only with --play360)
+# web360: lane t3-a stage 4; as web360.session VIEW_LIMITS and DEFAULT_VIEW_DEG (that package loads only with --web360)
+WEB360_VIEW_MIN, WEB360_VIEW_MAX, WEB360_VIEW_DEFAULT = 20.0, 120.0, 70.0
+WEB360_FACTORY = None   # web360: None = web360.session.Web360Session; tests put a fake class here
 PREDICT360_MAX_MS = 200
 PREDICT360_DEFAULT_MS = 50.0           # --predict360-ms auto before the session has a measured latency
 from _paths import bundled_exe  # noqa: E402
@@ -53,6 +56,9 @@ from health import IDLE_TEXT, THUMB_H, THUMB_W, HealthMonitor, IdleWatch, make_p
 WIDTH, HEIGHT = 1920, 1080
 IS_MAC = sys.platform == 'darwin'
 IS_LINUX = sys.platform.startswith('linux')
+# t3-ci: the 360 site mode (--web360) is built and checked on Windows only (display modes, console handlers, finding
+# our browser's processes); elsewhere it is refused with one line before anything starts. Tests of its logic set it.
+WEB360_OS = sys.platform == 'win32'
 ALL_ENCODERS = ['h264_nvenc', 'h264_amf', 'h264_qsv', 'h264_vaapi', 'h264_videotoolbox', 'libx264']
 ALL_CAPTURES = ['ddagrab', 'gdigrab', 'avfoundation', 'x11grab']
 # macOS: Apple's hardware encoder (VideoToolbox) first, then the processor. Screen via AVFoundation.
@@ -100,6 +106,44 @@ class StreamError(RuntimeError):
 
 class GogglesLost(RuntimeError):
     """The connection to the goggles ended (unplugged, switched off)."""
+
+
+# Fix D6 (live run 21b): after a dead-man event the process sends the goggles the stop request and NOTHING after
+# it. deadman.STOPPING is set as deadman's first action; the sender then parks the calling thread before any new
+# connection, capture (re)start, head-tracking request or stream byte, and deadman's os._exit ends the process.
+DEADMAN_PARK_S = 30.0       # deadman exits within EXIT_DEADLINE_S (4.5 s); past this the park ends the process itself
+
+
+def deadman_stopping():
+    """True once deadman (the launcher's, the Mac or deploy entry point's) has fired. The sender alone: False."""
+    ev = getattr(sys.modules.get('deadman'), 'STOPPING', None)
+    return ev is not None and ev.is_set()
+
+
+def park_if_stopping():
+    """Never returns once deadman has fired: the thread waits for deadman's exit and talks to nothing."""
+    if not deadman_stopping():
+        return
+    end = time.monotonic() + DEADMAN_PARK_S
+    while time.monotonic() < end:
+        time.sleep(0.2)
+    os._exit(130)           # deadman.EXIT_CODE; only if deadman's own exit never came
+
+
+def goggles_send(sock, data):
+    """Every byte the sender writes to the goggles' bridge goes through here (fix D6: none after dead-man)."""
+    park_if_stopping()
+    sock.sendall(data)
+
+
+class PictureStopped(StreamError):
+    """t3-b (#76): the goggles stopped showing frames after the first confirmed picture, and one retry did not
+    bring them back. The run ends through the launcher's normal stop so the goggles return to their own screen."""
+
+
+PICTURE_STOPPED_TEXT = ('The goggles stopped showing the picture while this PC kept sending it. The program stops '
+                        'the stream so the goggles return to their own screen; if they do not, switch them off '
+                        'and on.')
 
 
 def find_ffmpeg(explicit=None):
@@ -187,10 +231,15 @@ def _encoder_args(encoder, fps, mbit, keyframe_s, x264_threads=1, preset='', vbv
 #    ("Failed to created derived device context: -40", ENOSYS, test laptop 2026-12-03). Built, not
 #    measured (no NVIDIA- or AMD-owned screen here); on an ffmpeg without scale_d3d11 the probe fails
 #    ("Filter not found") and the copy path is used.
+#    Stage L0 (main PC, RTX 4090, driver 616.92, bundled ffmpeg 9.1 essentials, 2026-12-04): the filter's
+#    options are `width`/`height` (`w=` was refused: "Option not found"). With the right names it still
+#    fails on this NVIDIA card ("Could not create the texture (80070057)", from ddagrab and from hwupload,
+#    also in ffmpeg 9.0.1), and 9.1 cannot derive CUDA (-40) or D3D12 from D3D11: NVIDIA keeps the copy
+#    path through the same one-line probe fallback. AMD with scale_d3d11 is not measured.
 GPU_SCALE = {
     'h264_qsv': 'hwmap=derive_device=qsv,format=qsv,vpp_qsv=%sw=%d:h=%d:format=nv12:async_depth=1',
-    'h264_nvenc': 'scale_d3d11=%sw=%d:h=%d:format=nv12',
-    'h264_amf': 'scale_d3d11=%sw=%d:h=%d:format=nv12',
+    'h264_nvenc': 'scale_d3d11=%swidth=%d:height=%d:format=nv12',
+    'h264_amf': 'scale_d3d11=%swidth=%d:height=%d:format=nv12',
 }
 
 
@@ -198,9 +247,58 @@ GPU_SCALE = {
 # owner, download only the 1080p nv12 picture (3 MB instead of 15-20 MB) and encode on the other adapter.
 OWNER_SCALE = {
     'intel': 'hwmap=derive_device=qsv,format=qsv,vpp_qsv=w=%d:h=%d:format=nv12:async_depth=1,hwdownload,format=nv12',
-    'nvidia': 'scale_d3d11=w=%d:h=%d:format=nv12,hwdownload,format=nv12',
-    'amd': 'scale_d3d11=w=%d:h=%d:format=nv12,hwdownload,format=nv12',
+    'nvidia': 'scale_d3d11=width=%d:height=%d:format=nv12,hwdownload,format=nv12',
+    'amd': 'scale_d3d11=width=%d:height=%d:format=nv12,hwdownload,format=nv12',
 }
+
+
+# Stage L0b (main PC, RTX 4090, bundled ffmpeg 9.1, 2026-12-04): when the captured screen already has the
+# stream's size (1920x1080, e.g. after L5 switched the display for a web360 session) no scale is needed:
+# ddagrab's D3D11 bgra texture goes straight into the encoder ("Using input frames context (format d3d11)
+# with h264_nvenc", no hwdownload; NVENC converts to 4:2:0 itself, colours checked against a download).
+# Measured on a 1920x1080 region of the 4K 30 Hz desktop (l0b/matrix2.txt): 30.0 / 59.8 / 70.2 pictures/s at
+# 30 / 60 / 100, but capture->packet p50/p95 3.5/58 ms, 9.6/50, 35/52 against the copy chain's 7.8/10.6,
+# 8.1/14.4, 7.6/11.9: a heavier tail; a whole 1080p desktop at 60 Hz is not measured (the lead's latprobe).
+# NVIDIA only: AMF taking a D3D11 bgra texture is not measured, AMD and Intel keep their chains.
+# Lead 20 after live run 2 (review B r1 R2): on the WHOLE 1920x1080 60 Hz desktop the no-resize chain was better
+# (A p50/p95 17.22/45.76 ms against 26.91/55.46, one run each), so it is used, but ONLY inside a --web360 session
+# (`native_chain_on`); every other user keeps exactly the 1.4.0 chain.
+GPU_NATIVE = ('h264_nvenc',)
+NATIVE_GPU_CHAIN = True     # internal switch: False = the no-resize chain is never probed (scale/copy as before)
+_WEB360_RUN = [False]       # set by run(): this program streams a --web360 session
+_NATIVE_OK = {}             # (encoder, display) -> True when the no-resize probe opened on that display
+
+
+# Lead 20 (review B r2 N1): the scale_d3d11 chain of NVIDIA and AMD (above, with the option names L0 found) never
+# gave a picture anywhere: 1.4.0 always failed its probe on the old option name, so every NVIDIA and AMD user
+# streamed by the copy path; on this RTX 4090 it fails with the right names; AMD was never measured. OFF: it is
+# never probed or built, in no run. What would turn it on: a live run, inside a --web360 session, on a card where
+# the probe opens, with the picture in the goggles checked by eye (NVIDIA and AMD separately). Even then it
+# applies only inside --web360 (`gpu_probe_encoders`); a run without --web360 keeps 1.4.0's ladder.
+D3D11_SCALE_CHAIN = False
+D3D11_SCALE_ENCODERS = ('h264_nvenc', 'h264_amf')
+
+
+def native_chain_on():
+    """The one predicate for the no-resize chain: the switch is on AND this run is a --web360 session."""
+    return bool(NATIVE_GPU_CHAIN and _WEB360_RUN[0])
+
+
+def d3d11_scale_on():
+    """The scale_d3d11 chain may be probed: its switch is on AND this run is a --web360 session."""
+    return bool(D3D11_SCALE_CHAIN and _WEB360_RUN[0])
+
+
+def gpu_probe_encoders():
+    """Encoders whose zero-copy path the ladder probes. Without --web360 exactly what 1.4.0 could open: Intel's
+    vpp_qsv only (1.4.0 also ran the nvenc/amf probe, which always failed on the option name). Inside --web360:
+    NVENC for the no-resize chain (the live run's chain), AMF only with the scale switch on."""
+    encs = ['h264_qsv']
+    if native_chain_on() or d3d11_scale_on():
+        encs.append('h264_nvenc')
+    if d3d11_scale_on():
+        encs.append('h264_amf')
+    return tuple(encs)
 
 
 def gpu_scale_chain(encoder, zoom=1.0):
@@ -212,6 +310,140 @@ def gpu_scale_chain(encoder, zoom=1.0):
             raise ValueError('zoom is only available on the Intel GPU path')
         crop = 'cw=iw/%g:ch=ih/%g:' % (zoom, zoom)
     return GPU_SCALE[encoder] % (crop, WIDTH, HEIGHT)
+
+
+def display_mode(display):
+    """(width, height, refresh Hz) of the monitor `display` now, or None when not known.
+
+    Only a DdaOutput that carries its GDI device name (`\\\\.\\DISPLAY1`, from autotune's monitor list) is
+    read, with EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS): a plain output index is not mapped to a
+    monitor here (output 0 of an adapter is not always the primary). Read-only; Windows only."""
+    name = getattr(display, 'name', None)
+    if not name or sys.platform != 'win32':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+
+        class DEVMODEW(ctypes.Structure):
+            _fields_ = ([('dmDeviceName', w.WCHAR * 32)] + [(n, w.WORD) for n in
+                        ('dmSpecVersion', 'dmDriverVersion', 'dmSize', 'dmDriverExtra')] +
+                        [('dmFields', w.DWORD), ('dmPositionX', w.LONG), ('dmPositionY', w.LONG),
+                         ('dmDisplayOrientation', w.DWORD), ('dmDisplayFixedOutput', w.DWORD)] +
+                        [(n, ctypes.c_short) for n in ('dmColor', 'dmDuplex', 'dmYResolution', 'dmTTOption',
+                                                       'dmCollate')] +
+                        [('dmFormName', w.WCHAR * 32), ('dmLogPixels', w.WORD)] +
+                        [(n, w.DWORD) for n in ('dmBitsPerPel', 'dmPelsWidth', 'dmPelsHeight', 'dmDisplayFlags',
+                                                'dmDisplayFrequency', 'dmICMMethod', 'dmICMIntent', 'dmMediaType',
+                                                'dmDitherType', 'dmReserved1', 'dmReserved2', 'dmPanningWidth',
+                                                'dmPanningHeight')])
+        dm = DEVMODEW()
+        dm.dmSize = ctypes.sizeof(DEVMODEW)
+        if not ctypes.windll.user32.EnumDisplaySettingsW(str(name), -1, ctypes.byref(dm)):
+            return None
+        hz = int(dm.dmDisplayFrequency)
+        return int(dm.dmPelsWidth), int(dm.dmPelsHeight), (hz if hz > 1 else 0)   # 0/1 = "hardware default"
+    except Exception:  # the mode is a hint: never stop the picture over it
+        return None
+
+
+def _native_key(encoder, display):
+    return encoder, getattr(display, 'name', '') or '', int(display) if isinstance(display, int) else -1
+
+
+def native_fits(encoder, display, probed=False):
+    """True when the no-resize chain is used for `encoder` on `display`: the switch is on, the encoder takes
+    ddagrab's texture as it is, the monitor's current size is the stream's size and (probed=True) the
+    no-resize probe opened on this display."""
+    if not native_chain_on() or encoder not in GPU_NATIVE:
+        return False
+    if probed and not _NATIVE_OK.get(_native_key(encoder, display)):
+        return False
+    mode = display_mode(display)
+    return bool(mode) and mode[:2] == (WIDTH, HEIGHT)
+
+
+def session_gpu_chain(encoder, display, gpu_paths):
+    """(gpu_path, native) for a capture (re)start inside a session (review B r1 R1): only a chain that was probed
+    for the screen's size now. The no-resize probe ends the ladder early, so the scale chain of that encoder was
+    never probed: when the size changed since, the session goes on with the copy path of the same encoder (the
+    path 1.4.0 used there), never with the unprobed scale chain."""
+    if encoder not in (gpu_paths or ()):
+        return False, False
+    if native_fits(encoder, display, probed=True):
+        return True, True
+    if _NATIVE_OK.get(_native_key(encoder, display)):
+        return False, False          # only the no-resize chain was probed and the size is no longer 1920x1080
+    return True, False
+
+
+# Stage L6: capture at the desktop's refresh rate instead of a fixed 100 when the desktop runs slower (ddagrab
+# asked for 100 at a 30 Hz desktop repeats pictures on its own timer and delivered ~65/s at 4K; asked for 30 or
+# 60 it delivers exactly 30.0 / 60.0, stage L0). Internal switch, default off until the lead flips it at the
+# merge with L2b (the plan: "capture stays 100 until L2b is in").
+# Lead 20 (decision 4b + live run 2): on, but ONLY inside a --web360 session and ONLY at a refresh rate proven on
+# real goggles (R4 30 Hz 4K, R2/R3/R5 60 Hz: late-dropped 0); any other rate and every other user: the 1.4.0 rates.
+CAPTURE_AT_REFRESH = True
+PROVEN_RATES = (30, 50, 60, 100)
+
+
+def refresh_hz(hz):
+    """Windows reports 59.94 Hz as 59 (and some panels 61): 59..61 count as 60."""
+    return 60 if 59 <= (hz or 0) <= 61 else int(hz or 0)
+
+
+def capture_rate(args, capture, display, fps, log=print):
+    """The rate to capture, encode and announce: `fps`, or the desktop's refresh rate when CAPTURE_AT_REFRESH
+    is on, the run is a --web360 session, the grabber is ddagrab, the refresh is in PROVEN_RATES and lower
+    than `fps`. The plan's fps is lowered with it (dataclasses.replace keeps its step policy), so the autotune
+    judges the rate that really runs. A rate lowered here is re-read from the requested one at the next start
+    (review B r1 R4): a desktop that got faster gets its rate back."""
+    asked = getattr(args, 'refresh_lowered', None)        # (requested, given) of the last lowering
+    if asked and fps == asked[1]:
+        fps = asked[0]
+        plan = getattr(args, 'plan', None)
+        if plan is not None and dataclasses.is_dataclass(plan) and int(getattr(plan, 'fps', 0) or 0) == asked[1]:
+            args.plan = dataclasses.replace(plan, fps=asked[0])
+    args.refresh_lowered = None
+    if (not CAPTURE_AT_REFRESH or not getattr(args, 'web360', None) or capture != 'ddagrab'
+            or getattr(args, 'source', 'desktop') == 'test'):
+        return fps
+    mode = display_mode(display)
+    hz = refresh_hz(mode[2] if mode else 0)
+    if hz not in PROVEN_RATES or hz >= fps:
+        return fps
+    plan = getattr(args, 'plan', None)
+    if plan is not None and dataclasses.is_dataclass(plan) and int(getattr(plan, 'fps', 0) or 0) > hz:
+        args.plan = dataclasses.replace(plan, fps=hz)
+    args.refresh_lowered = (fps, hz)
+    # live run 2: the latency probe still counted repeated and skipped captures at the desktop's rate (R2: 1259 /
+    # 787 in 60 s; ddagrab repeats the last picture when the desktop presents late): fewer, not none
+    log('capture at the desktop\'s %d Hz instead of %d fps (fewer repeated pictures)' % (hz, fps))
+    return hz
+
+
+def sized_cut_applies(args, capture, display, fps):
+    """Lead 20 item 6: the sized hand-over (lane L2b) only where the live runs showed zero late drops: a --web360
+    session capturing at the desktop's proven rate. Run R1 (capture at 100 on a 60 Hz desktop, sized cut) had
+    late-dropped 42 against 0 with the old cut; everybody else keeps the 1.4.0 cut."""
+    if not getattr(args, 'web360', None) or capture != 'ddagrab':
+        return False
+    mode = display_mode(display)
+    hz = refresh_hz(mode[2] if mode else 0)
+    return hz in PROVEN_RATES and hz == fps
+
+
+def sized_cut_possible(args, ffmpeg, encoder, framing):
+    """(sized possible, line to print or '') for a session. Review B r2: without --web360 neither the one-time
+    `ffmpeg -h full` check nor the "Picture hand-over" line (1.4.0 had neither; the cut there is the AUD cut)."""
+    if not getattr(args, 'web360', None) or framing != 'annexb':
+        return False, ''
+    sized = encoder in SIZED_ENCODERS and size_lines_supported(ffmpeg)
+    if sized:
+        return True, ''
+    return False, 'Picture hand-over: at the next picture (%s).' % (
+        (size_lines_why(ffmpeg) or 'packet sizes not checked') if encoder in SIZED_ENCODERS else
+        'packet sizes not checked for %s' % encoder)
 
 
 def screen_is_16_9(w, h):
@@ -228,7 +460,7 @@ DEFAULT_FRAMING = 'annexb'
 def encoder_command(ffmpeg, source, fps, mbit, display, keyframe_s, frames=0,
                     encoder='h264_nvenc', capture='ddagrab', out='pipe:1', zoom=1.0, x264_threads=1,
                     region=None, pan_port=0, gpu_path=False, owner_scale='', framing='annexb', stamp_epoch=0,
-                    encoder_preset='', vbv_frames=0, pipe_input=()):
+                    encoder_preset='', vbv_frames=0, pipe_input=(), native=False, size_lines=False):
     """Full ffmpeg command: grab the screen, fit it into 1920x1080, encode, write raw H.264.
 
     encoder_preset / vbv_frames: the plan's numbers for this encoder (see `_encoder_args`).
@@ -294,6 +526,11 @@ def encoder_command(ffmpeg, source, fps, mbit, display, keyframe_s, frames=0,
         cmd += ['-f', 'x11grab', '-draw_mouse', '1', '-framerate', str(fps)] + grab + ['-i', src, '-vf', stamp + fit]
     elif capture == 'gdigrab':
         cmd += ['-f', 'gdigrab', '-framerate', str(fps), '-draw_mouse', '1', '-i', 'desktop', '-vf', stamp + fit]
+    elif gpu_path and native and encoder in GPU_NATIVE and zoom <= 1.0:
+        # stage L0b: the screen already has the stream's size (see GPU_NATIVE): no filter after the grabber
+        # but the stamp; the D3D11 texture goes to the encoder as it is (no hwdownload, no scale)
+        cmd += dda_device + ['-filter_complex', 'ddagrab=output_idx=%d:framerate=%d:draw_mouse=1,%snull[v]'
+                             % (display, fps, stamp), '-map', '[v]']
     elif gpu_path and encoder in GPU_SCALE and (zoom <= 1.0 or encoder == 'h264_qsv'):
         # t2-a stage 3, zero-copy on the adapter that owns the screen: the grabbed D3D11 texture is
         # scaled to 1080p nv12 and encoded on the same GPU, nothing is downloaded. Only offered when
@@ -338,7 +575,51 @@ def encoder_command(ffmpeg, source, fps, mbit, display, keyframe_s, frames=0,
         return cmd + ['-f', 'null', '-']
     if flv:
         return cmd + ['-f', 'flv', '-flvflags', 'no_duration_filesize', out]
+    if size_lines and encoder in SIZED_ENCODERS:
+        # lane L2b: one stderr line per encoded packet with its size, so the reader hands a picture on
+        # when its last byte is in instead of at the next AUD (annexb.AccessUnitSplitter sized=True)
+        cmd += ['-stats_enc_post', 'pipe:2', '-stats_enc_post_fmt', SIZE_FORMAT]
     return cmd + ['-f', 'h264', out]
+
+
+# Lane L2b: encoders whose packet sizes were checked against the bytes on the pipe on the main PC
+# (2026-12-04, scripts in the lane file): one packet = one access unit, written unchanged by -f h264.
+# QSV, AMF, VAAPI, VideoToolbox: not checked, they keep the next-AUD cut.
+SIZED_ENCODERS = ('h264_nvenc', 'libx264')
+# ffmpeg builds (the version of their banner) whose printed packet sizes were compared with the bytes on
+# the pipe, NVENC and libx264, 30/60/100 fps, a restart, >= 3000 pictures each (lane file of L2b):
+# the bundled gyan.dev 9.1 essentials (what users get) and the main PC's Shutter Encoder build.
+# Any other build keeps the next-AUD cut (review r1, R1).
+SIZED_FFMPEG_BUILDS = ('9.1-essentials_build-www.gyan.dev', 'N-113238-g1c061bf0d4')
+_SIZE_SUPPORT = {}
+_SIZE_WHY = {}
+_VERSION = re.compile(rb'ffmpeg version (\S+)')
+
+
+def size_lines_supported(ffmpeg):
+    """True if this ffmpeg knows -stats_enc_post (FFmpeg 6.1+) and is a build whose sizes were checked;
+    asked once per binary. The reason for False is in ``size_lines_why``."""
+    if ffmpeg not in _SIZE_SUPPORT:
+        try:
+            r = subprocess.run([ffmpeg, '-h', 'full'], capture_output=True, timeout=15,
+                               creationflags=NO_WINDOW)
+            m = _VERSION.search(r.stderr or b'') or _VERSION.search(r.stdout or b'')
+            build = m.group(1).decode('ascii', 'replace') if m else '?'
+            if b'-stats_enc_post_fmt' not in (r.stdout or b''):
+                _SIZE_WHY[ffmpeg] = 'this ffmpeg has no -stats_enc_post'
+            elif build not in SIZED_FFMPEG_BUILDS:
+                _SIZE_WHY[ffmpeg] = 'packet sizes not checked for ffmpeg %s' % build
+            else:
+                _SIZE_WHY[ffmpeg] = ''
+        except (OSError, subprocess.TimeoutExpired):
+            _SIZE_WHY[ffmpeg] = 'this ffmpeg did not answer -h full'
+        _SIZE_SUPPORT[ffmpeg] = not _SIZE_WHY[ffmpeg]
+    return _SIZE_SUPPORT[ffmpeg]
+
+
+def size_lines_why(ffmpeg):
+    """Why ``size_lines_supported`` said False ('' if it said True or was seeded)."""
+    return _SIZE_WHY.get(ffmpeg, '')
 
 
 def probe(ffmpeg, source, capture, encoder, fps, display, gpu_path=False):
@@ -364,9 +645,34 @@ def probe_gpu_path(ffmpeg, encoder, fps, display):
     """Encode a few frames on the zero-copy path. Returns (ok, why not).
 
     Opens only when the encoder's GPU owns the screen (ddagrab's D3D11 device is the owner's; mapping it
-    to another vendor's encoder fails within a second) and the screen is 16:9 (no GPU pad)."""
-    cmd = encoder_command(ffmpeg, 'desktop', fps, 20, display, 1, frames=6, encoder=encoder, capture='ddagrab',
-                          out='null', gpu_path=True)
+    to another vendor's encoder fails within a second) and the screen is 16:9 (no GPU pad).
+
+    Stage L0b: when the screen already has the stream's size (`native_fits`), the no-resize chain is probed
+    first; it must open AND ddagrab must report the stream's size. If it does not, the scale chain is
+    probed as before and the answer carries why (one log line in the ladder: "ok (...)" or "no (...)")."""
+    key = _native_key(encoder, display)
+    _NATIVE_OK.pop(key, None)
+    note = ''
+    if native_fits(encoder, display):
+        ok, why = _probe_gpu_cmd(encoder_command(ffmpeg, 'desktop', fps, 20, display, 1, frames=6, encoder=encoder,
+                                                 capture='ddagrab', out='null', gpu_path=True, native=True),
+                                 need_size=(WIDTH, HEIGHT))
+        if ok:
+            _NATIVE_OK[key] = True
+            return True, 'no resize: the %dx%d screen goes to the encoder as it is' % (WIDTH, HEIGHT)
+        note = 'no-resize chain failed (%s)' % (why[:120] or 'failed')
+    if encoder in D3D11_SCALE_ENCODERS and not d3d11_scale_on():
+        # review B r2 N1: the scale_d3d11 chain is off (see D3D11_SCALE_CHAIN): the copy path of this encoder
+        return False, note or 'the screen is not %dx%d and the GPU scale chain is off' % (WIDTH, HEIGHT)
+    ok, why = _probe_gpu_cmd(encoder_command(ffmpeg, 'desktop', fps, 20, display, 1, frames=6, encoder=encoder,
+                                             capture='ddagrab', out='null', gpu_path=True))
+    if note:
+        return (True, note + '; scaling on the GPU instead') if ok else (False, '%s | %s' % (note, why))
+    return ok, why
+
+
+def _probe_gpu_cmd(cmd, need_size=None):
+    """Run a GPU-path probe command at verbose level. Returns (ok, why not)."""
     cmd[cmd.index('-loglevel') + 1] = 'verbose'          # for ddagrab's "Opened dxgi output N with dimensions"
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=25, creationflags=NO_WINDOW)
@@ -381,6 +687,9 @@ def probe_gpu_path(ffmpeg, encoder, fps, display):
     if r.returncode != 0:
         return False, ' | '.join(error_lines('\n'.join(ln for ln in err.splitlines()
                                                       if 'error' in ln.lower() or 'fail' in ln.lower())))
+    if need_size and not (size and (int(size.group(1)), int(size.group(2))) == tuple(need_size)):
+        return False, 'ddagrab opened %s, not %dx%d' % ('x'.join(size.groups()) if size else 'an unknown size',
+                                                        need_size[0], need_size[1])
     return True, ''
 
 
@@ -470,7 +779,7 @@ def _context(source, display, probe_fn, encoders, want_encoder, want_capture, lo
              check_adapters=True):
     ctx = ProbeContext(source, display, probe_fn, CAPTURES, encoders, want_encoder, want_capture, log, failed,
                        encoder_possible=lambda e: encoder_possible(e, _adapter_names()),
-                       gpu_capable=getattr(probe, 'gpu_path_capable', False), gpu_encoders=tuple(GPU_SCALE),
+                       gpu_capable=getattr(probe, 'gpu_path_capable', False), gpu_encoders=gpu_probe_encoders(),
                        software_fps=SOFTWARE_FPS, check_adapters=check_adapters, try_gpu=gpu_paths is not None)
     ctx.vendors = ENCODER_VENDOR
     return ctx
@@ -519,12 +828,13 @@ def _legacy_pipelines(ffmpeg, source, display, want_encoder=None, want_capture=N
             if source != 'test' and not want_encoder and not encoder_possible(encoder, names):
                 log('  skip %-10s: no %s graphics adapter' % (encoder, ENCODER_VENDOR[encoder]))
                 continue
-            if (gpu_paths is not None and capture == 'ddagrab' and source != 'test' and encoder in GPU_SCALE
+            if (gpu_paths is not None and capture == 'ddagrab' and source != 'test' and encoder in gpu_probe_encoders()
                     and getattr(probe, 'gpu_path_capable', False)):
                 gpu_paths.discard(encoder)
                 ok, err = probe(ffmpeg, source, capture, encoder, fps, display, gpu_path=True)
                 log('  try %-8s + %-10s on the screen\'s GPU (no copy): %s'
-                    % (capture, encoder, 'ok' if ok else 'no (%s)' % (err[:160] or 'failed')))
+                    % (capture, encoder, ('ok (%s)' % err[:160] if err else 'ok') if ok
+                       else 'no (%s)' % (err[:160] or 'failed')))
                 if ok:
                     gpu_paths.add(encoder)
                     found = True
@@ -649,6 +959,15 @@ GUARD_FPS = 105            # encoder output above this rate means it is draining
 GUARD_WINDOW_S = 3
 GUARD_WINDOWS = 2          # consecutive windows above GUARD_FPS before the pipeline restarts
 STALL_S = 5.0              # no access unit from the encoder for this long (not paused) = stalled
+SHOWN_STALL_S = 5.0        # t3-b: after the confirmed picture, frames sent but none shown this long = picture stopped
+SHOWN_BACK_S = 10.0        # t3-b: the one retry must reach the confirmed picture within this long after the stop
+SHOWN_ACK_S = 1.0          # t3-b r2: a sent frame gets this long for its ack before it counts as not shown
+PICTURE_CONFIRMED_SHOWN = 30             # t3-b r2: the session's `confirmed` threshold (stats['shown'] >= 30)
+PICTURE_STOPPED = 'picture stopped'      # session err (and stats line start, contract C1) of the guard
+PICTURE_NOT_BACK = 'picture not back'    # session err of the retry that did not reach the confirmed picture
+PICTURE_BACK = 'picture back'            # t3-b r2: stats line start: the retry reached the confirmed picture
+# t3-b r2: the run's picture state, total['picture_state'] (lane file, "state machine")
+PICTURE_NORMAL, PICTURE_RETRY, PICTURE_RECOVERED = 'normal', 'retry', 'recovered'
 IDR_CAP_BYTES = 1 << 20    # goggles limit: an AU above 1 MiB is never sent (R22)
 STEP_DOWN = 0.9            # bitrate factor after an AU over the cap (sender's own step without autotune)
 PING_S = 1.0               # EP_PING period (contract 10): PONGs feed latency.ClockFit
@@ -664,8 +983,9 @@ def perf_us():
 class StderrTail:
     """Thread that keeps reading ffmpeg's stderr so the pipe never fills; keeps the last lines."""
 
-    def __init__(self, stream, keep=40):
+    def __init__(self, stream, keep=40, sizes=None):
         self.stream = stream
+        self.sizes = sizes          # annexb.SizeLines: packet-size lines go there, not into the tail
         self.lines = []
         self.keep = keep
         self.count = 0
@@ -695,6 +1015,8 @@ class StderrTail:
             self._add(buf)
 
     def _add(self, raw):
+        if self.sizes is not None and self.sizes.line(raw):
+            return
         ln = raw.decode('utf-8', 'replace').strip()
         if not ln:
             return
@@ -851,8 +1173,16 @@ class FreshQueue:
             return item, key
         return None
 
+    def wait_for_key(self, now):
+        """Any thread: drop everything up to the next keyframe. One step under the lock, time first (review B r1
+        R3: the reader thread's two-store assignment let the session read need_idr=True with no time)."""
+        with self.cond:
+            self.idr_wait_since = now
+            self.need_idr = True
+
     def need_restart(self, now):
-        return self.need_idr and now - self.idr_wait_since > self.idr_wait_max
+        since = self.idr_wait_since
+        return self.need_idr and since is not None and now - since > self.idr_wait_max
 
     def get(self, timeout=0.5):
         """Block until an AU can be sent; None on timeout, END when the encoder has stopped."""
@@ -963,8 +1293,11 @@ class KeyframeThumbs:
 
 
 def encoder_reader(stdout, fq, guard, stats, pts_clock, clock=time.monotonic, on_key=None, capture_clock=None,
-                   log=None):
+                   log=None, sizes=None):
     """Thread: split the encoder output into AUs, strip filler, stamp pts, queue them.
+    ``sizes`` (annexb.SizeLines, lane L2b): ffmpeg's per-packet size lines; with them a raw Annex-B
+    picture is queued as soon as its last byte is read (AccessUnitSplitter sized=True), from this
+    thread or from the stderr thread that brings the size, under one lock so the order stays.
     ``on_key(au)`` gets every keyframe (the idle dim's picture check).
 
     The framing is read from the stream: FLV (starts with b'FLV', t2-a stage 5) gives one AU per tag
@@ -972,10 +1305,21 @@ def encoder_reader(stdout, fq, guard, stats, pts_clock, clock=time.monotonic, on
     flvdemux.CaptureClock): that time is the pts and sets the AU's age in ``fq``, so a picture that
     sat in ffmpeg is old even when the queue is empty. Anything else is raw Annex-B (``--framing
     annexb``): split at the next AUD, pts and age from the read time, as before."""
-    state = {'demux': None, 'head': b'', 'over_cap': False}
+    state = {'demux': None, 'head': b'', 'over_cap': False, 'closed': False, 'trips': 0}
     skip = getattr(pts_clock, 'skip', None)    # RenderPts: a dropped AU still used its frame (t5a-s5 m2)
 
     def queue(units):
+        if sized is not None and sized.trips != state['trips']:
+            # lane L2b, after any doubt: a check of the sized cut tripped, so a picture already handed
+            # on may have been wrong; nothing more leaves (queued or coming) until a keyframe
+            state['trips'] = sized.trips
+            if hasattr(fq, 'wait_for_key'):
+                fq.wait_for_key(clock())
+            else:                       # a stand-in queue: time first, then the flag
+                fq.idr_wait_since = clock()
+                fq.need_idr = True
+            if log is not None:
+                log('Picture hand-over: waiting for the next keyframe after that.')
         for item in units:
             au, ts = (item[0], item[2]) if isinstance(item, tuple) else (item, None)
             now = clock()
@@ -1027,23 +1371,46 @@ def encoder_reader(stdout, fq, guard, stats, pts_clock, clock=time.monotonic, on
             if chunk[:3] == b'FLV':
                 state['demux'] = FlvDemuxer()
             else:
-                state['demux'] = AccessUnitSplitter()
+                state['demux'] = sized if sized is not None else AccessUnitSplitter()
         d = state['demux']
         return d.feed_timed(chunk) if isinstance(d, FlvDemuxer) else d.feed(chunk)
 
     if capture_clock is None:
         capture_clock = CaptureClock()
+    lock = threading.Lock()
+    sized = None
+    if sizes is not None:
+        sized = AccessUnitSplitter(sized=True, note=log)
+        stats['au_sized'] = sized
+
+        def announced(n, size):
+            with lock:
+                if state['closed']:
+                    return
+                try:
+                    queue(sized.announce(n, size))
+                except ValueError as e:         # a picture over the limit: same end as on the reader side
+                    stats['reader_err'] = str(e)
+                    state['closed'] = True
+                    fq.close()
+        sizes.attach(announced)
     try:
         while True:
             chunk = stdout.read(1 << 16)
             if not chunk:
                 break
-            queue(split(chunk))
-        if isinstance(state['demux'], AccessUnitSplitter):
-            queue(state['demux'].flush())
+            with lock:
+                if state['closed']:
+                    break
+                queue(split(chunk))
+        with lock:
+            if isinstance(state['demux'], AccessUnitSplitter) and not state['closed']:
+                queue(state['demux'].flush())
     except (OSError, ValueError) as e:
         stats['reader_err'] = str(e)
     finally:
+        with lock:
+            state['closed'] = True
         fq.close()
 
 
@@ -1146,7 +1513,12 @@ def reader_loop(sock, stats, opentrack, stop, on_log):
             if mtype == ep.EP_POSE:
                 pose = ep.parse_pose(payload)
                 stats['pose'] = pose
-                stats['pose_t'] = time.monotonic()
+                stats['pose_t'] = time.monotonic()      # vr360 player's clock (kept)
+                stats['pose_pt'] = time.perf_counter()  # web360 pump: pose age at send
+                stats['pose_seq'] = stats.get('pose_seq', 0) + 1
+                ev = stats.get('pose_event')
+                if ev is not None:
+                    ev.set()                            # web360 pump sends this pose now
                 opentrack.send(pose)
             elif mtype == ep.EP_FRAME:
                 fr = ep.parse_frame(payload)
@@ -1298,9 +1670,11 @@ class DdaOutput(int):
     A monitor on DXGI adapter 1 has output_idx 0 *of that adapter*; without the device ffmpeg grabs
     output 0 of adapter 0 instead."""
 
-    def __new__(cls, output_idx, device_args=()):
+    def __new__(cls, output_idx, device_args=(), name=''):
         obj = super().__new__(cls, int(output_idx))
         obj.device_args = list(device_args or ())
+        obj.name = name or ''          # GDI device name (\\.\DISPLAY1) for display_mode(); '' = unknown
+
         return obj
 
 
@@ -1319,7 +1693,7 @@ def _autotune_monitor(text, analysis, autotune, log):
     if text is not None and m.get('hint'):
         log(m['hint'])
     t = autotune.ddagrab_target(m)
-    return DdaOutput(t['output_idx'], t['device_args'])
+    return DdaOutput(t['output_idx'], t['device_args'], name=m.get('name') or '')
 
 
 def resolve_monitor(args, log=print, analyse=None, analysis=None):
@@ -1482,6 +1856,7 @@ def session(args, ffmpeg, capture, encoder, fps):
     Returns a dict: reason ('lost' = goggles gone, 'ended' = ffmpeg stopped, 'blind' = the
     goggles never displayed a frame), shown, sent, seconds, err.
     """
+    park_if_stopping()                   # fix D6: no new connection, capture or head-tracking request after dead-man
     pan_port = 0
     if getattr(args, 'pan', False) and capture == 'x11grab' and args.source != 'test':
         with socket.socket() as probe_sock:
@@ -1496,19 +1871,29 @@ def session(args, ffmpeg, capture, encoder, fps):
     play360 = capture == PIPE360
     world = play360 and getattr(args, 'world_screen', None) is not None    # --world rides the same path
     holder = {'player': None}            # contract 15: the 360 player of the running encoder
+    framing = 'annexb' if play360 and not world else getattr(args, 'framing', None) or DEFAULT_FRAMING
+    # lane L2b: hand each raw picture on when its last byte is in (packet sizes from ffmpeg); else the next-AUD cut
+    sized, hand_over = sized_cut_possible(args, ffmpeg, encoder, framing)
+    sized_ok = sized       # lead 20 item 6: per start, only where sized_cut_applies (see start_pipeline)
+    if hand_over and not getattr(args, 'quiet', False):
+        print(hand_over)
 
     def command(fps, pipe_input=()):
         # the current plan (a step changes it) gives this encoder's preset and the VBV size (request 5)
         preset, vbv_frames = plan_encoder_numbers(getattr(args, 'plan', None), encoder)
+        gpu_path, native = session_gpu_chain(encoder, display, getattr(args, 'gpu_paths', None)) \
+            if capture == 'ddagrab' else (False, False)
+        if capture == 'ddagrab' and not gpu_path and encoder in (getattr(args, 'gpu_paths', None) or ()):
+            args.on_stats('the screen is no longer %dx%d: %s goes on by the copy path (the chain probed for this '
+                          'size)' % (WIDTH, HEIGHT, encoder))
         cmd = encoder_command(ffmpeg, args.source, fps, args.mbit, display, args.keyframe_seconds,
-                               encoder_preset=preset, vbv_frames=vbv_frames,
-                               frames=args.frames, encoder=encoder, capture=capture,
-                               zoom=getattr(args, 'zoom', 1.0),
-                               x264_threads=getattr(args, 'x264_threads', 1),
-                               region=getattr(args, 'region', None), pan_port=pan_port,
-                               gpu_path=capture == 'ddagrab' and encoder in (getattr(args, 'gpu_paths', None) or ()),
-                               framing='annexb' if play360 and not world else getattr(args, 'framing', None) or DEFAULT_FRAMING,
-                               stamp_epoch=epoch, pipe_input=pipe_input)
+                              encoder_preset=preset, vbv_frames=vbv_frames,
+                              frames=args.frames, encoder=encoder, capture=capture,
+                              zoom=getattr(args, 'zoom', 1.0),
+                              x264_threads=getattr(args, 'x264_threads', 1),
+                              region=getattr(args, 'region', None), pan_port=pan_port,
+                              gpu_path=gpu_path, native=native,
+                              framing=framing, stamp_epoch=epoch, pipe_input=pipe_input, size_lines=sized)
         if world and encoder == 'libx264' and getattr(args, 'x264_threads', 1) > 1:
             cmd[cmd.index('ultrafast')] = 'superfast'   # --world: sliced threads leave time for it (see parse_args)
         return cmd
@@ -1520,12 +1905,15 @@ def session(args, ffmpeg, capture, encoder, fps):
                       if play360 else None)
         except Exception as e:     # decode.Refused (not a 360 video) or a broken file: one line
             raise StreamError(str(e).splitlines()[0] if str(e) else repr(e)) from e
+        nonlocal sized
+        sized = sized_ok and sized_cut_applies(args, capture, display, fps)
         cmd = command(fps, player.input_args() if player is not None else ())
         capture_clock = CaptureClock(epoch=epoch if encoder in STAMPED_ENCODERS else None)    # spawn anchor: perf_counter right before ffmpeg starts
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                              stdin=subprocess.PIPE if player is not None else None, creationflags=NO_WINDOW)
         # ffmpeg blocks when nobody reads its stderr and the 4 KB pipe fills (train-1 D1)
-        tail = StderrTail(p.stderr)
+        sizes = SizeLines() if sized else None
+        tail = StderrTail(p.stderr, sizes=sizes)
         tail.start()
         pts = PtsClock()
         if player is not None:
@@ -1543,7 +1931,7 @@ def session(args, ffmpeg, capture, encoder, fps):
         threading.Thread(target=encoder_reader,
                          args=(p.stdout, q, PileUpGuard(), stats, pts),
                          kwargs={'on_key': getattr(args, 'on_keyframe', None),
-                                 'capture_clock': capture_clock,
+                                 'capture_clock': capture_clock, 'sizes': sizes,
                                  'log': None if getattr(args, 'quiet', False) else print},
                          daemon=True).start()
         return p, tail, q
@@ -1563,6 +1951,7 @@ def session(args, ffmpeg, capture, encoder, fps):
             pass
         tail.join(1.0)
 
+    park_if_stopping()
     try:
         sock = socket.create_connection((args.host, args.port), timeout=10)
     except OSError as e:
@@ -1579,10 +1968,17 @@ def session(args, ffmpeg, capture, encoder, fps):
     result = dict(reason='ended', shown=0, sent=0, seconds=0.0, err='')
     proc = None
     pan = None
+    # stage L6: one rate for the grabber, the encoder's GOP/VBV, FreshQueue's age limit, EP_STREAM and the plan
+    fps = capture_rate(args, capture, display, fps, args.on_stats)
+    # stage L5: under --web360 a later mode change (by anybody) restarts the capture once with the new size/rate
+    mode_watch = None
+    if getattr(args, 'web360', None) and capture == 'ddagrab' and getattr(display, 'name', ''):
+        from web360.display import ModeWatch
+        mode_watch = ModeWatch(lambda: display_mode(display))
     try:
-        sock.sendall(ep.stream_msg(WIDTH, HEIGHT, fps))
+        goggles_send(sock, ep.stream_msg(WIDTH, HEIGHT, fps))
         if args.headtrack:
-            sock.sendall(ep.ctrl_msg(ep.EP_OP_HEADTRACK, 1))
+            goggles_send(sock, ep.ctrl_msg(ep.EP_OP_HEADTRACK, 1))
         opentrack = OpentrackForwarder(args.opentrack_port)
         t = threading.Thread(target=reader_loop, args=(sock, stats, opentrack, stop, args.on_goggles_log),
                              daemon=True)
@@ -1598,6 +1994,10 @@ def session(args, ffmpeg, capture, encoder, fps):
         if getattr(args, 'latprobe', 0) and getattr(args, 'latprobe_deadline', None) is None:
             args.latprobe_deadline = t0 + args.latprobe       # contract 14: the clock starts with the picture
         confirmed = False
+        shown_seen, unshown_since, unshown_sent = 0, None, 0     # t3-b: frames sent since `shown` last grew
+        unshown_times = deque()          # t3-b r2: send times of those frames, the last SHOWN_STALL_S only
+        back_s = getattr(args, 'shown_back_s', None)     # t3-b: set by _stream_one in RETRY (the one retry)
+        back_from = getattr(args, 'shown_back_from', None) or t0     # t3-b r1: counted from the picture stop
         monitor = getattr(args, 'health_monitor', None)
         pause_au = getattr(args, 'pause_frame', None)
         pause_clock = PtsClock()
@@ -1606,6 +2006,7 @@ def session(args, ffmpeg, capture, encoder, fps):
         idle_au = getattr(args, 'idle_frame', None)
         while not stop.is_set():
             item = fq.get(0.5)
+            park_if_stopping()           # fix D6: no restart reason, no line, no byte after dead-man
             if monitor is not None:
                 stats['health'] = monitor.health
             if idle is not None:
@@ -1615,11 +2016,11 @@ def session(args, ffmpeg, capture, encoder, fps):
             if heat or idled:
                 # no video while paused; the dark frame goes out once a second
                 stats['paused'], stats['pause_reason'] = True, ('health' if heat else 'idle')
-                fq.need_idr, fq.idr_wait_since = True, time.monotonic()
+                fq.wait_for_key(time.monotonic())
                 item = None if item is not FreshQueue.END else item
                 au = pause_au if heat else (idle_au or pause_au)
                 if au and time.monotonic() - last_pause_send >= 1.0:
-                    sock.sendall(ep.video_msg(au, pause_clock.next(), True))
+                    goggles_send(sock, ep.video_msg(au, pause_clock.next(), True))
                     last_pause_send = time.monotonic()
             else:
                 stats['paused'], stats['pause_reason'] = False, None
@@ -1667,17 +2068,22 @@ def session(args, ffmpeg, capture, encoder, fps):
                 # t2-a stage 7: the plan's step-down restarts only ffmpeg; the connection stays and the
                 # goggles get EP_STREAM again with the new rate before the first picture of the new encoder
                 old_fps, old_mbit = fps, args.mbit
-                fps = apply_plan(args, new_plan, fps)
+                fps = capture_rate(args, capture, display, apply_plan(args, new_plan, fps), args.on_stats)
                 args.on_stats('%s: %d fps %s Mbit/s -> %d fps %s Mbit/s, restarting the encoder in the same '
                               'connection' % (cap_note if over_cap else step_word, old_fps, old_mbit,
                                               fps, args.mbit))
                 stop_pipeline(proc, err_tail)
                 proc = None
-                sock.sendall(ep.stream_msg(WIDTH, HEIGHT, fps))
+                goggles_send(sock, ep.stream_msg(WIDTH, HEIGHT, fps))
                 proc, err_tail, fq = start_pipeline(fps)
                 counter = 'step_ups' if step_word == 'autotune step-up' else 'step_downs'
                 stats[counter] = stats.get(counter, 0) + 1
                 continue
+            if mode_watch is not None and mode_watch.changed():
+                args.on_stats('the monitor mode changed (now %dx%d at %d Hz), restarting the screen capture'
+                              % mode_watch.base)
+                result['reason'], result['err'] = 'restart', 'display mode changed'
+                break
             better = getattr(args, 'better_capture', None)
             if better is not None and better.ready.is_set():
                 args.on_stats('%s + %s works again (probe ok), restarting the pipeline with it' % better.found)
@@ -1695,11 +2101,11 @@ def session(args, ffmpeg, capture, encoder, fps):
                 break
             if time.monotonic() - last_ping >= PING_S:
                 # pinged from this thread only: two writers on one socket would interleave messages
-                sock.sendall(ep.ping_msg(perf_us()))
+                goggles_send(sock, ep.ping_msg(perf_us()))
                 last_ping = time.monotonic()
             if item is not None:
                 (au, pts), key = item
-                sock.sendall(ep.video_msg(au, pts, key))
+                goggles_send(sock, ep.video_msg(au, pts, key))
                 # pts is a capture time only with a trusted capture clock (wall/qpc). Annex-B pts is the
                 # read time and a 'spawn' pts counts the ffmpeg startup: both give send->push, never an
                 # unmeasured capture->push (line, lat_total_p95_ms, plan.step_down)
@@ -1720,6 +2126,40 @@ def session(args, ffmpeg, capture, encoder, fps):
             if not confirmed and stats['shown'] >= 30:
                 confirmed = True
                 args.on_picture(capture, encoder, fps, stats)
+            # t3-b (#76): the guard never runs while paused (health, idle, the 360 player's own pause)
+            held = stats['paused'] or bool(getattr(holder['player'], 'paused', False))
+            if back_s is not None:
+                # t3-b r2 (RETRY): success is the confirmed picture, not one shown frame; the deadline counts from
+                # the picture stop across everything, a pause does not extend it
+                if confirmed:
+                    back_s = None
+                    args.picture_back = True     # t3-b r3: the one event that promotes RETRY -> RECOVERED
+                    args.on_stats(f'{PICTURE_BACK}: the goggles show the picture again')
+                elif now - back_from >= back_s:
+                    result['reason'], result['err'] = 'restart', PICTURE_NOT_BACK
+                    break
+            if held or not confirmed or stats['shown'] > shown_seen:
+                shown_seen, unshown_since, unshown_sent = stats['shown'], None, stats['sent']
+                unshown_times.clear()
+            elif stats['sent'] > unshown_sent:
+                # t3-b r2: `unshown_since` is the FIRST sent frame not shown yet; a gap in sending never moves it
+                if unshown_since is None:
+                    unshown_since = now
+                unshown_sent = stats['sent']
+                unshown_times.append(now)
+                while unshown_times[0] < now - SHOWN_STALL_S:
+                    unshown_times.popleft()
+                # The evidence must be a frame that had SHOWN_ACK_S for its ack. A frame sent just now (the first
+                # one after an encoder gap) cannot have been acked yet, so it alone never fires the guard; frames
+                # from before such a gap (older than SHOWN_STALL_S) are not evidence about the picture now.
+                # The allowance is at most half the window (only shorter windows of tests need that).
+                ack_s = min(SHOWN_ACK_S, SHOWN_STALL_S / 2)
+                if now - unshown_since >= SHOWN_STALL_S and unshown_times[0] <= now - ack_s:
+                    args.on_stats(f'{PICTURE_STOPPED}: the goggles showed no new frame for {SHOWN_STALL_S:.0f} s '
+                                  f'while the PC kept sending')
+                    result['reason'], result['err'] = 'restart', PICTURE_STOPPED
+                    result['stopped_at'] = now
+                    break
             if not confirmed and now - t0 > args.blind_seconds and stats['sent'] > fps * 3:
                 result['reason'] = 'blind'
                 break
@@ -1867,6 +2307,244 @@ class RunDirWriter:
             fh.close()
 
 
+# web360: lane t3-a stage 4. With --web360 the head pose the sender already receives turns the 360 view of
+# deovr.com or youtube.com in our own browser on the streamed monitor (web360.session.Web360Session). Nothing new
+# goes to the goggles: they get the ordinary screen stream. Plan: docs/wip/train-plan/t3-a-web360.md.
+_WEB360_OPEN = []   # web360: sessions not stopped yet; closed at interpreter exit as the last belt
+
+
+def _web360_close_all():
+    """web360: atexit belt, so the browser never outlives the program (stop() is safe twice)."""
+    while _WEB360_OPEN:
+        s = _WEB360_OPEN.pop()
+        try:
+            s.stop()
+        except Exception:  # noqa: BLE001 - exit path: nothing to tell
+            pass
+
+
+def web360_check(args, error):
+    """web360: refusals of `parse_args` (`error` = parser.error): the OS, the start, --play360, the view, Chrome/Edge."""
+    if not WEB360_OS:
+        error('--web360 (the 360 site mode) runs on Windows only for now: nothing was started')
+    if args.play360:
+        error('--web360 and --play360 cannot run together: choose one')
+    if not args.web360.strip():
+        error('--web360 needs deovr, youtube or a web address')
+    from web360.session import start_url
+    try:
+        start_url(args.web360)
+    except ValueError:
+        error('--web360 must be deovr, youtube or a web address, not %r' % args.web360)
+    if not WEB360_VIEW_MIN <= args.web360_fov <= WEB360_VIEW_MAX:
+        error('--web360-fov must be between %g and %g degrees' % (WEB360_VIEW_MIN, WEB360_VIEW_MAX))
+    from web360.browser import find_browser
+    if not find_browser():
+        error('--web360 needs Google Chrome or Microsoft Edge on this PC; install Chrome and start again')
+    args.headtrack = True      # the head pose comes with the ordinary stream
+
+
+def web360_monitor_rect(args, analysis):
+    """web360: {'left','top','width','height'} of the streamed monitor from autotune's list; None = the primary
+    monitor (no list: other OS, DXGI failed). Coordinates as DXGI gives them (DPI scaling: not verified)."""
+    if not isinstance(analysis, dict) or not analysis.get('monitors'):
+        return None
+    m = None
+    text = getattr(args, 'monitor', None)
+    if (text is None or str(text).strip() == '') and getattr(args, 'display_given', False):
+        m = {'adapter_index': 0, 'output_index': int(args.display)}    # the old --display N: adapter 0's output
+    else:
+        try:
+            import autotune
+            m = autotune.resolve_monitor(analysis, text)
+        except Exception:  # noqa: BLE001 - the window then opens on the primary monitor
+            return None
+    for a in analysis.get('adapters') or ():
+        if (a.get('index') or 0) != (m.get('adapter_index') or 0):
+            continue
+        for o in a.get('outputs') or ():
+            if (o.get('index') or 0) == (m.get('output_index') or 0) and o.get('width') and o.get('height'):
+                return {k: int(o.get(k) or 0) for k in ('left', 'top', 'width', 'height')}
+    return None
+
+
+class Web360Link:
+    """web360: one browser per program. Started at the first confirmed picture, fed the newest session's stats
+    (a restart or a reconnect makes a new stats dict), kept over a reconnect, stopped once."""
+
+    def __init__(self, args, log=print):
+        self.args, self.log = args, log
+        self.stats = None
+        self.session = None
+        self.starts = 0
+        self.closer = None
+        self.ended = False      # stopped, refused or the window closed: no second browser in this program
+        self.pose_event = threading.Event()     # reader_loop sets it on each pose (one event over reconnects)
+
+    def pose(self):
+        s = self.stats
+        return s.get('pose') if s else None
+
+    def pose_meta(self):
+        """(sequence number, perf_counter time) of the newest pose, for the web360 pump."""
+        s = self.stats
+        return (s.get('pose_seq'), s.get('pose_pt')) if s else (None, None)
+
+    def lat_meta(self):
+        """(latency.FrameJoin, its lock) of the newest stream, for the web360 latency line (stage L1)."""
+        s = self.stats
+        return (s.get('latency'), s.get('lat_lock')) if s else (None, None)
+
+    def picture(self, stats):
+        self.stats = stats
+        stats['pose_event'] = self.pose_event
+        if self.session is not None or self.ended:
+            return
+        a = self.args
+        cls = WEB360_FACTORY
+        if cls is None:
+            from web360.session import Web360Session as cls
+        self.starts += 1
+        try:
+            s = cls(a.web360, self.pose, monitor=getattr(a, 'web360_monitor', None),
+                    view_deg=getattr(a, 'web360_fov', WEB360_VIEW_DEFAULT), say=self.log,
+                    direct=getattr(a, 'web360_hook', 'on') != 'off', pose_event=self.pose_event,
+                    pose_meta=self.pose_meta, lat_meta=self.lat_meta, run_dir=getattr(a, 'latprobe_dir', None),
+                    predict_ms=getattr(a, 'web360_predict_ms', None))
+        except Exception as e:  # noqa: BLE001 - the screen stream must go on
+            self.ended = True
+            self.log('web360: the 360 site could not start (%s); the goggles go on showing the screen.' % e)
+            return
+        self.session = s
+        if not _WEB360_OPEN:
+            import atexit
+            atexit.register(_web360_close_all)
+        _WEB360_OPEN.append(s)
+        try:
+            ok = s.start()
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            self.log('web360: the browser did not start (%s); the goggles go on showing the screen.' % e)
+        if not ok:
+            self.stop()
+
+    def check(self):
+        """The user closed the browser window: the stream goes on as an ordinary screen stream, one line."""
+        s = self.session
+        if s is not None and not s.alive:
+            self.session, self.ended = None, True
+            # called from the streaming loop: the join of the browser thread must not hold the picture
+            self.closer = threading.Thread(target=self._close, args=(s,), name='web360-close', daemon=True)
+            self.closer.start()
+            self.log('web360: the browser window is closed; the goggles go on showing the screen as usual.')
+
+    def stop(self):
+        self.ended = True
+        s, self.session = self.session, None
+        if s is not None:
+            self._close(s)
+
+    @staticmethod
+    def _close(s):
+        try:
+            s.stop()
+        except Exception:  # noqa: BLE001 - stop() never raises by contract; the exit path must go on
+            pass
+        try:
+            _WEB360_OPEN.remove(s)
+        except ValueError:      # the atexit belt or another close took it already
+            pass
+
+
+def web360_prepare(args, log=print):
+    """web360: once per args, wrap `on_picture` (opens the browser) and `on_stats` (notices a closed window).
+    None without --web360."""
+    if not getattr(args, 'web360', None):
+        return None
+    link = getattr(args, 'web360_link', None)
+    if link is None:
+        link = args.web360_link = Web360Link(args, log)
+        picture = getattr(args, 'on_picture', None) or (lambda *a: None)
+        stats_line = getattr(args, 'on_stats', None) or (lambda line: None)
+
+        def on_picture(capture, encoder, fps, stats):
+            picture(capture, encoder, fps, stats)
+            link.picture(stats)
+
+        def on_stats(line):
+            stats_line(line)
+            link.check()
+        args.on_picture, args.on_stats = on_picture, on_stats
+    return link
+
+
+def web360_stop(args):
+    """web360: close the browser of this run; safe twice and without --web360."""
+    link = getattr(args, 'web360_link', None)
+    if link is not None:
+        link.stop()
+    hold = getattr(args, 'web360_display_hold', None)
+    if hold is not None:
+        hold.restore()      # stage L5: exactly once (atexit and the console handler call the same)
+
+
+# web360 stage L5: the display mode for the 360 session (web360/display.py). Tests put a fake user32 here.
+DISPLAY_USER32 = None
+DISPLAY_STATE_PATH = None   # None = %LOCALAPPDATA%/ShramkoGogglesLink/web360-display.json
+_DISPLAY_STARTUP = []       # the left-over check runs once per process
+
+
+def _display_backend():
+    if DISPLAY_USER32 is None and sys.platform != 'win32':
+        return None
+    from web360.display import Win32Display
+    return Win32Display(DISPLAY_USER32)
+
+
+def display_startup(log=print):
+    """Any start (stream, web360 or not): a mode left by a killed 360 session comes back, one line. Never raises."""
+    if _DISPLAY_STARTUP:
+        return
+    _DISPLAY_STARTUP.append(True)
+    try:
+        backend = _display_backend()
+        if backend is not None:
+            from web360.display import restore_stale
+            restore_stale(backend, DISPLAY_STATE_PATH, say=log)
+    except Exception as e:  # noqa: BLE001 - the picture must start anyway
+        log('Display mode check skipped (%s).' % e)
+
+
+def _web360_predict_ms(value):
+    """argparse type of --web360-predict-ms (stage L3): 'auto' or 0..80."""
+    from web360.predict import parse_ms
+    return parse_ms(value)
+
+
+def web360_display_switch(args, log=print):
+    """Stage L5: `--web360` + `--web360-display auto` on a named monitor: switch once per program. True = switched
+    now (the caller reads the monitor list again)."""
+    if not getattr(args, 'web360', None) or getattr(args, 'web360_display', 'auto') != 'auto':
+        return False
+    if getattr(args, 'web360_display_hold', None) is not None:
+        return False        # a reconnect of the launcher: the mode is held already
+    name = getattr(getattr(args, 'display', None), 'name', '')
+    if not name:
+        return False
+    try:
+        backend = _display_backend()
+        if backend is None:
+            return False
+        from web360.display import DisplayHold
+        hold = DisplayHold(name, backend, say=log, path=DISPLAY_STATE_PATH,
+                           kernel32=getattr(args, 'display_kernel32', None))
+    except Exception as e:  # noqa: BLE001 - the picture goes on in the current mode
+        log('web360: the monitor mode stays (%s).' % e)
+        return False
+    args.web360_display_hold = hold
+    return hold.apply('auto')
+
+
 def run(args, log=print):
     """Keep the picture in the goggles: pick a working pipeline, restart it when capture stops.
 
@@ -1875,8 +2553,17 @@ def run(args, log=print):
     if getattr(args, 'latprobe_dir', None) and getattr(args, 'recorder', None) is None:
         args.recorder = RunDirWriter(args.latprobe_dir, dict(latprobe=getattr(args, 'latprobe', 0),
                                                               fps=args.fps, mbit=args.mbit, source=args.source))
+    _WEB360_RUN[0] = bool(getattr(args, 'web360', None))    # native_chain_on(): only a --web360 session
+    display_startup(log)    # stage L5: a mode left by a killed 360 session comes back first
+    # web360: the browser opens at the first picture in the goggles (Web360Link), once per program
+    web360_prepare(args, log)
+    keep_web360 = False
     try:
         return _run(args, log)
+    # web360: the launcher reconnects with the same args after a lost connection: the browser stays for that
+    except GogglesLost:
+        keep_web360 = True
+        raise
     finally:
         if getattr(args, 'recorder', None) is not None:
             args.recorder.close()
@@ -1889,6 +2576,10 @@ def run(args, log=print):
                 on_stop()
             except Exception as e:  # the hook must not hide the original error
                 log('Stop hook failed: %s' % e)
+        # web360: every other end closes the browser (normal end, Ctrl+C, StreamError, SystemExit), after the
+        # goggles' stop hook above
+        if not keep_web360:
+            web360_stop(args)
 
 
 def _analysis(log=print):
@@ -1913,6 +2604,14 @@ def _run(args, log=print):
     analysis = _analysis(log)                       # one DXGI walk for the monitor and the plan
     # contract 9 / request 1: --monitor (or the primary monitor) picks the captured screen; unknown -> exit 2
     args.display = resolve_monitor(args, log, analysis=analysis)
+    # web360 stage L5: the monitor mode is switched BEFORE anything reads its size or rate (probes, capture rate,
+    # the browser's rectangle); after a switch the monitor list is read again
+    if web360_display_switch(args, log):
+        analysis = _analysis(log)
+        args.display = resolve_monitor(args, log, analysis=analysis)
+    # web360: the browser window goes on the streamed monitor
+    if getattr(args, 'web360', None):
+        args.web360_monitor = web360_monitor_rect(args, analysis)
     if getattr(args, 'play360', None) or getattr(args, 'world_screen', None) is not None:
         # contract 15: the 360 player (or --world) feeds the encoder; encoders are probed on ffmpeg's test picture
         args.headtrack = True
@@ -2008,6 +2707,12 @@ def _record_fps(args, fps):
         update(fps=int(fps))
 
 
+def _picture_not_back(log, cause):
+    """t3-b r2: the end of the run in RETRY. The log keeps the measured cause; people read the picture-stop text."""
+    log('The picture did not come back after the retry (%s). Stopping the stream.' % cause)
+    return PictureStopped(PICTURE_STOPPED_TEXT)
+
+
 def _stream_one(args, ffmpeg, capture, encoder, total, tried, log):
     """Keep one grabber + encoder going; True = switch to the better grabber."""
     if True:
@@ -2022,7 +2727,21 @@ def _stream_one(args, ffmpeg, capture, encoder, total, tried, log):
         quick_fails = 0
         while True:
             _record_fps(args, fps)
-            r = session(args, ffmpeg, capture, encoder, fps)
+            # t3-b r2: the run's picture state NORMAL -> RETRY -> RECOVERED, in `total` across sessions and encoders
+            state = total.setdefault('picture_state', PICTURE_NORMAL)
+            args.shown_back_s = SHOWN_BACK_S if state == PICTURE_RETRY else None
+            args.shown_back_from = total.get('picture_stop_at')    # t3-b r1: the bound counts from the picture stop
+            args.picture_back = False          # t3-b r3: set by session together with the `picture back:` line
+            try:
+                r = session(args, ffmpeg, capture, encoder, fps)
+            except Exception as e:  # noqa: BLE001 - t3-b: in RETRY any failure ends the run the same way
+                park_if_stopping()       # fix D6: no GogglesLost to the launcher's reconnect after dead-man
+                if state == PICTURE_RETRY and args.picture_back:
+                    total['picture_state'] = PICTURE_RECOVERED      # t3-b r3: the picture was back; its own cause
+                elif state == PICTURE_RETRY:
+                    raise _picture_not_back(log, '%s: %s' % (type(e).__name__, (str(e).splitlines() or [''])[0][:200])) from e
+                raise
+            park_if_stopping()           # fix D6: no restart line, no reconnect, no redeploy after dead-man
             fps = r.get('fps', fps)          # a step-down inside the session lowered it
             total['fps'] = fps               # what the goggles' last EP_STREAM said (self-test G2 checks it)
             _record_fps(args, fps)
@@ -2032,6 +2751,23 @@ def _stream_one(args, ffmpeg, capture, encoder, total, tried, log):
             if args.frames or r['reason'] in ('probe done', 'player quit'):
                 total['done'] = True
                 return False
+            err = r.get('err') or ''
+            # t3-b r2 (#76): RETRY succeeds only when the retry session reached the confirmed picture before the
+            # deadline; any other end of it (lost, blind, any restart, ended) ends the run: never a GogglesLost
+            # (the launcher would redeploy) and never a second new connection
+            if state == PICTURE_RETRY:
+                if args.picture_back:          # t3-b r3: only with the `picture back:` line, never by a count
+                    state = total['picture_state'] = PICTURE_RECOVERED
+                else:
+                    raise _picture_not_back(log, '%s: %s' % (r['reason'], (err.splitlines() or ['no message'])[0][:200]))
+            if r['reason'] == 'restart' and err.startswith(PICTURE_STOPPED):
+                if state == PICTURE_RECOVERED:
+                    raise PictureStopped(PICTURE_STOPPED_TEXT)      # the second stop in the run: no second retry
+                log('The goggles stopped showing the picture. Connecting once more to send them a fresh picture.')
+                total['picture_state'] = PICTURE_RETRY
+                total['picture_stop_at'] = r.get('stopped_at') or time.monotonic()
+                time.sleep(0.2)
+                continue
             if r['reason'] == 'lost':
                 raise GogglesLost('the goggles stopped answering (%s)' % (r['err'][:200] or 'connection closed'))
             died = r['reason'] == 'ended' and (r.get('err') or '').startswith(PLAYER360_STOPPED)
@@ -2074,7 +2810,14 @@ def _stream_one(args, ffmpeg, capture, encoder, total, tried, log):
             else:
                 quick_fails += 1
                 log('Capture ended after %d frames (%s).' % (r['sent'], r['err'][-300:] or 'no message'))
-                if quick_fails >= 3:
+                if quick_fails >= 3 and on_gpu and getattr(args, 'web360', None):
+                    # review B r1 R1: a GPU chain that fails in the session falls back to the copy path of the
+                    # same encoder (what 1.4.0 ran there) before the next encoder is tried. Review B r2: only in a
+                    # --web360 session; without it Intel QSV keeps 1.4.0's order (3 quick fails -> next encoder)
+                    args.gpu_paths.discard(encoder)
+                    on_gpu, quick_fails = False, 0
+                    log('%s on the screen\'s GPU stopped 3 times; going on with the copy path.' % encoder)
+                elif quick_fails >= 3:
                     break
             time.sleep(1.0)
     return False
@@ -2153,6 +2896,22 @@ def parse_args(argv=None):
                    help='360 player: field of view in degrees (default 60)')
     p.add_argument('--predict360-ms', default='auto', dest='predict360_ms', metavar='MS',
                    help='360 player: head prediction in ms, 0 to 200; auto (default) = measured latency, 0 = off')
+    # web360: lane t3-a stage 4; a 360 video site in our own browser, the head pose turns its view
+    p.add_argument('--web360', nargs='?', const='deovr', default=None, metavar='deovr|youtube|URL',
+                   help='open a 360 video site (default deovr) in Chrome or Edge on the streamed monitor; '
+                        'turning the head turns the view of the site\'s player')
+    p.add_argument('--web360-fov', type=float, default=WEB360_VIEW_DEFAULT, dest='web360_fov', metavar='DEG',
+                   help='360 site: field of view in degrees, %g to %g (default %g)'
+                        % (WEB360_VIEW_MIN, WEB360_VIEW_MAX, WEB360_VIEW_DEFAULT))
+    p.add_argument('--web360-hook', choices=('on', 'off'), default='on', dest='web360_hook',
+                   help='DeoVR: off = use the site\'s own gyroscope setting instead of setting the view directly')
+    p.add_argument('--web360-display', choices=('auto', 'keep'), default='auto', dest='web360_display',
+                   help='360 site: auto (default) = the streamed monitor runs 1920x1080 at 60 Hz or more during '
+                        'the session when it is slower than 60 Hz or larger than 2560x1440, and your mode comes '
+                        'back at the end; keep = never change the monitor mode')
+    p.add_argument('--web360-predict-ms', type=_web360_predict_ms, default=None, dest='web360_predict_ms',
+                   metavar='auto|MS', help='360 site: send the head pose this far ahead of the delay, auto (default) '
+                   '= the measured delay, 0 = the raw pose, at most 80; P in the browser switches it off and on')
     p.add_argument('--world', action='store_true',
                    help='fixed-in-space screen: the picture stays put as you turn your head (needs numpy and '
                         'opencv-python). In a terminal: m mirror / fixed, r recenter, + - size, ] [ curve')
@@ -2165,8 +2924,8 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     args.world_screen = None
     if args.world:
-        if args.pan or args.play360:
-            p.error('--world cannot be used with --pan or --play360')
+        if args.pan or args.play360 or args.web360:
+            p.error('--world cannot be used with --pan, --play360 or --web360')
         try:
             import world_screen
         except ImportError:
@@ -2186,6 +2945,9 @@ def parse_args(argv=None):
             args.framing = 'flv' if args.framing == DEFAULT_FRAMING else args.framing
     if args.play360 is not None and not args.play360.strip():
         p.error('--play360 needs a video file')
+    # web360: a wrong start, --play360 with it, or no Chrome/Edge: one line before any step toward the goggles
+    if args.web360 is not None:
+        web360_check(args, p.error)
     if not FOV360_MIN <= args.fov360 <= FOV360_MAX:
         p.error('--fov360 must be between %g and %g degrees' % (FOV360_MIN, FOV360_MAX))
     if args.predict360_ms != 'auto':
@@ -2294,7 +3056,11 @@ def main(argv=None):
     code = tuning_report(args)
     if code is not None:
         sys.exit(code)
-    total = run(args)
+    # web360: run() keeps the browser over a lost connection for a reconnect; this program does not reconnect
+    try:
+        total = run(args)
+    finally:
+        web360_stop(args)
     print('done: sent %d frames, goggles displayed %d' % (total['sent'], total['shown']))
 
 

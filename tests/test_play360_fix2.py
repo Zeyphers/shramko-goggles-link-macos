@@ -135,7 +135,8 @@ def test_faq_says_what_a_damaged_file_does():
 def _run_spec_check(collected):
     text = open(SPEC, encoding='utf-8').read()
     start = text.index("hiddenimports += collect_submodules('moderngl')")
-    end = text.index('a = Analysis(')
+    end = text.find('# --- goggles-bridge (begin) ---', start)   # int pr73: that block has its own test
+    end = end if end > 0 else text.index('a = Analysis(')
     scope = {'hiddenimports': [], 'collect_submodules': lambda pkg: list(collected.get(pkg, []))}
     exec(compile(text[start:end], SPEC, 'exec'), scope)  # noqa: S102 - our own spec, the check lines only
     return scope['hiddenimports']

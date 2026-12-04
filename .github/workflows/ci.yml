@@ -13,6 +13,8 @@
 # - CI fix 17: run 47154003176 lost its ubuntu job to the apt step (19 min instead of 20 s), then the
 #   20 min job limit. The apt step has its own 8 min limit (fails fast and by name), the gates step 25 min,
 #   each gate 900 s (scripts/gates.py --timeout names the hung test), the job 35 min.
+# - t3-ci (train 3): run 47283475379 ended the windows G4 at 900 s with 98 % of the tests done (the 360 site
+#   tests drive a headless browser on a software GPU there). Each gate 1800 s, the gates step 40 min, the job 50.
 name: ci
 
 on:
@@ -29,7 +31,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
@@ -45,6 +47,19 @@ jobs:
           python-version: '3.13'
       - name: Tools
         run: python -m pip install --disable-pip-version-check pytest==8.3.5 ruff==0.17.6 pyusb==1.2.1
+      # The five needs_upstream tests (tests/test_bridge_goggles2.py, tests/test_bridge_guard_stages.py) compare our
+      # packet templates and limits with the real goggles-bridge. They skip unless SHRAMKO_GOGGLES_BRIDGE points at
+      # a checkout. Fetch it outside the workspace at exactly the pinned commit (PINNED_COMMIT in
+      # orchestrator/bridge_goggles2.py) and fail on any difference. No device on a hosted runner; the loader
+      # checks every file against orchestrator/goggles_bridge.sha256 before it imports anything.
+      - name: goggles-bridge at the pinned commit (for the needs_upstream tests)
+        run: |
+          pin=$(python -c "import re,pathlib; print(re.search(r\"PINNED_COMMIT = '([0-9a-f]{40})'\", pathlib.Path('orchestrator/bridge_goggles2.py').read_text(encoding='utf-8')).group(1))")
+          test "$pin" = "f15306426c0ba063daec9acf4dfdcf4538f5be69"
+          git clone --quiet https://github.com/Ammaar-Alam/goggles-bridge "$RUNNER_TEMP/goggles-bridge"
+          git -C "$RUNNER_TEMP/goggles-bridge" checkout --quiet "$pin"
+          test "$(git -C "$RUNNER_TEMP/goggles-bridge" rev-parse HEAD)" = "$pin"
+          echo "SHRAMKO_GOGGLES_BRIDGE=$RUNNER_TEMP/goggles-bridge" >> "$GITHUB_ENV"
       - name: ffmpeg (distro package)
         if: runner.os == 'Linux'
         timeout-minutes: 8
@@ -61,11 +76,11 @@ jobs:
             echo "GATE_BASE=HEAD~1" >> "$GITHUB_ENV"
           fi
       - name: Gates G1-G4, G6, links (G2 Linux only, G3 Windows only)
-        timeout-minutes: 25
+        timeout-minutes: 40
         run: |
           skip=G5,G3
           if [ "$RUNNER_OS" != "Linux" ]; then skip=G5,G2; fi
-          python -X utf8 scripts/gates.py --skip "$skip" --base "$GATE_BASE" --timeout 900
+          python -X utf8 scripts/gates.py --skip "$skip" --base "$GATE_BASE" --timeout 1800
       - name: G5 ruff (non-blocking until a ruff config lands)
         continue-on-error: true
         run: python -X utf8 scripts/gates.py --only G5

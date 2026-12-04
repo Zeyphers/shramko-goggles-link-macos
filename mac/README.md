@@ -33,6 +33,10 @@ bash mac/setup.sh
 environments: **`.venv`** runs the streamer, **`.venv-gui`** runs the app's dialogs (it must be
 a Homebrew framework Python, which the script handles).
 
+The launcher's FFmpeg VideoToolbox encoder needs FFmpeg 6.1 or newer for `-max_ref_frames`.
+With an older FFmpeg, leave encoder selection automatic for the x264 fallback, or update FFmpeg
+before forcing `--encoder h264_videotoolbox`.
+
 The first time you stream your actual desktop, grant **Screen Recording** permission:
 System Settings → Privacy & Security → Screen Recording → enable Terminal (or Goggles).
 

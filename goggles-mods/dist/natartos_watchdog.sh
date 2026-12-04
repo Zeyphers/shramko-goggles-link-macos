@@ -30,8 +30,13 @@
 # Each keep-alive also resets the no-client, first-client and stall counters, so encoder probes without a
 # client (up to 25 s each) and pauses that send nothing never trip those rules while the program is there.
 # A keep-alive after a gap of 15 s or more is logged once ("keep-alive back after N s"): the margin.
-# The WD_* variables exist for the test harness only; deploy starts the script without them.
+# The WD_* variables exist for the test harness only; deploy starts the script without them, except two
+# (fix-tmp-order): WD_CLOSED=deploy|uninstall on goggles whose /data/local/tmp the root shell cannot even
+# stat while SELinux is enforcing (deploy switched SELinux first there), and WD_TMPMODE=<octal> when deploy's
+# chmod 777 changed that folder's mode. Both come from the start command, never from a file.
 T=${WD_TMP:-/data/local/tmp}
+CLOSED=${WD_CLOSED:-}
+TMPMODE=${WD_TMPMODE:-}
 PROC=${WD_PROC:-/proc}
 KILL=${WD_KILL:-kill}
 NOCLIENT=${WD_NOCLIENT:-20}
@@ -187,6 +192,21 @@ restore_selinux() {
     return 1
 }
 
+# the mode deploy's chmod 777 replaced (WD_TMPMODE), set back once; nothing when it was 777 or unknown
+restore_tmpmode() {
+    [ -n "$TMPMODE" ] || return 0
+    case "$TMPMODE" in
+        [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;;
+        *) log "folder mode not valid ($TMPMODE): $T not changed"; return 1;;
+    esac
+    if chmod "$TMPMODE" "$T" 2>/dev/null; then
+        log "$T has its own mode $TMPMODE again"
+    else
+        log "WARNING: the mode of $T could not be set back to $TMPMODE"
+    fi
+    TMPMODE=
+}
+
 act() {
     # 'blocked' (an SELinux write did not read back; the PC's own or ours below) stays until a restart
     end=done
@@ -207,6 +227,26 @@ act() {
     log "receiver stopped"
     restore_stock_ui
     vendor_readonly
+    restore_tmpmode
+    if [ -n "$CLOSED" ]; then
+        # fix-tmp-order A2: once enforcing is back the root shell may not even stat this folder, so every
+        # write here comes before the SELinux step; the PC's decisive check is its own devmem read.
+        # Round 2 (F1): the state file keeps 'acting' through the SELinux write (never 'done' before it), so
+        # the PC's WD_STOP, which waits while it reads 'acting', cannot kill this script before its write;
+        # under enforcing that read is refused and the wait ends by itself.
+        rm -f "$STOPF" "$PIDF" "$ALIVEF"
+        if [ "$CLOSED" = uninstall ] && [ "$end" = done ]; then
+            log "$end: the goggles are back in their own state; SELinux next, this watchdog's files removed"
+            rm -f "$STATEF" "$LOG" "$T/natartos_watchdog.sh"
+            LOG=/dev/null
+        else
+            log "$end: the goggles are back in their own state; SELinux next (this folder closes with it)"
+        fi
+        restore_selinux
+        # a write that did not read back left the goggles permissive, so this write still lands (rule B)
+        [ "$end" = blocked ] && echo blocked > "$STATEF"
+        return 0
+    fi
     restore_selinux
     rm -f "$STOPF" "$PIDF" "$ALIVEF"
     echo $end > "$STATEF"
