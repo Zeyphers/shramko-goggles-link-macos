@@ -67,6 +67,11 @@ class FlvDemuxer:
         return AUD + b''.join(START + x for x in body)
 
     def feed(self, data):
+        return [(au, key) for au, key, _ in self.feed_timed(data)]
+
+    def feed_timed(self, data):
+        """Like feed(), but each item is (access_unit_bytes, is_keyframe, pts_ms): the tag timestamp
+        (32 bits, 1 ms steps) plus the composition time offset, as ffmpeg's muxer wrote it."""
         self.buf.extend(data)
         out = []
         if not self.header_done:
@@ -88,6 +93,7 @@ class FlvDemuxer:
             if len(self.buf) < total:
                 break
             body = bytes(self.buf[11:11 + size])
+            ts = int.from_bytes(self.buf[4:7], 'big') | (self.buf[7] << 24)
             del self.buf[:total]
             if ttype != 9 or len(body) < 5 or (body[0] & 0x0F) != 7:
                 continue                             # not H.264 video (script data etc.)
@@ -95,9 +101,10 @@ class FlvDemuxer:
                 self._parse_config(body[5:])
             elif body[1] == 1:
                 key = (body[0] >> 4) == 1
+                cts = int.from_bytes(body[2:5], 'big', signed=True)
                 au = self._access_unit(body[5:], key)
                 if au:
-                    out.append((au, key))
+                    out.append((au, key, (ts + cts) & 0xFFFFFFFF))
         return out
 
 

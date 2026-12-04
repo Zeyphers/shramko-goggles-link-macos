@@ -1,5 +1,19 @@
 # Merge order: PR #13, the rest of PR #11, the rest of PR #12 (written 2026-12-02)
 
+## Update 2026-12-03: lead decisions that replace parts of this plan
+
+- Question 1 is decided (2026-12-02): the only Mac capture helper is `macos-native/sgl-capture` (in `main`). The base of the
+  sender wiring is the SGLF path of PR #64 (mj-hwp): one option `--capture sck`, `SHRAMKO_SCK` for the helper path, macOS only,
+  paired with `h264_videotoolbox`. Order: the sender part of #64, then #62, then what is left of #13. Where the sections
+  below call PR #13 the base of the macOS capture, read #64.
+- PR #72 (shkurdado-a) wires the same helper a second time (`--capture sgl`): not taken as a second path; it stays open
+  until #64 lands, his live notes go to #64, and anything taken from it goes in under his name.
+- PR #52 (guy111a, Linux X11) is merged through `intake/pr-52` after release 1.3.2; the Linux launcher gap of issue #69
+  (one copy at a time, quick stop on SIGTERM) lands with it as an open item.
+- PR #70 (LAP87): only the N3 version matrix is taken, into `docs/research/n3/`; the firmware encryption note stays in his fork.
+- PR #73 (itamarbeer, Goggles 2 / Integra through goggles-bridge): `MERGE-AFTER-REWORK`; it becomes the base of the T4 bridge
+  path after a staged guard (identity first), a refusal with more than one DJI device, and a hash-checked pin of goggles-bridge.
+
 Plan for the lead, to run after release 1.3.0 (`train-1`, PR #43) is merged into `main`. Nothing here is
 merged yet. Source of decisions: the intake journal ("Shramko Goggles Link — приём чужих PR (правила и
 журнал)"), cited below as J-rules (section "Правила"), J-0112 (section "01.12.2026 вечер. Решение по

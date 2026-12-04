@@ -19,6 +19,7 @@ Run it and it does the rest, whatever the PC looks like:
 
 AGPL-3.0-or-later.
 """
+import math
 import os
 import platform
 import subprocess
@@ -26,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-__version__ = '1.3.2'
+__version__ = '1.4.0'
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / 'orchestrator'))
@@ -157,11 +158,300 @@ def say(text=''):
 FLAGS = {'--selfcheck', '--restore-usb', '--version', '--about', '--scan-report', '--uninstall', '--once',
          '--help', '-h',
          '--no-update-check',             # 1.3.1 contract 6: read by update_notice.at_start (lane d)
-         '--goggles-buttons'}             # 1.3.1 lane b2: experimental button grab (bridge -b), off by default
+         '--goggles-buttons',             # 1.3.1 lane b2: experimental button grab (bridge -b), off by default
+         '--list-monitors', '--tune-full', '--tuning-json'}   # T2 contract 9: passed on to the sender as they are
 BUTTONS_FLAG = '--goggles-buttons'
-VALUE_FLAGS = {'--goggles'}
+TUNING_FLAGS = ('--list-monitors', '--tune-full', '--tuning-json')
+REPORT_FLAGS = ('--list-monitors', '--tuning-json')     # answer and exit: no goggles, no guard, no admin, no adb
+PLAY360_FLAGS = ('--play360', '--fov360', '--predict360-ms')   # contract 15 (t5-a stage 5): the 360 player
+STREAM_VALUE_FLAGS = ('--preset', '--monitor', '--latprobe', '--latprobe-dir', '--framing',
+                      *PLAY360_FLAGS)   # also "--name value"
+VALUE_FLAGS = {'--goggles', *STREAM_VALUE_FLAGS}
 STREAM_PREFIXES = ('--encoder', '--capture', '--fps', '--frames', '--idle-minutes',
-                   '--x264-threads')      # passed on as --name=value; --x264-threads: 1.3.1 contract 3 (lane c)
+                   '--x264-threads',      # passed on as --name=value; --x264-threads: 1.3.1 contract 3 (lane c)
+                   '--preset', '--monitor', '--framing',   # T2 contract 9 (t2-b stage 8); --framing: t2-a
+                   '--latprobe', '--latprobe-dir',   # contract 14 probe mode
+                   *PLAY360_FLAGS)
+# t2-w r2 M1: the names are matched exactly (`--mon=X` or `--latprobe-d=X` would be argparse abbreviations in the
+# sender, a value the launcher never checked), and each is taken once: argparse keeps the LAST of a repeated key.
+
+
+def stream_name(a):
+    """`--name` of a `--name=value` the sender gets, else None (exact names only, no abbreviations)."""
+    name, eq, _ = a.partition('=')
+    return name if eq and name in STREAM_PREFIXES else None
+
+
+VIDEO_EXTENSIONS = ('.mp4', '.m4v', '.mov', '.mkv', '.webm', '.avi')
+
+
+def dropped_video(argv):
+    """argv with a bare video path (a file dropped on the program) as `--play360=<path>` (contract 15).
+
+    A bare argument maps when it has a video extension or is an existing file; values of `--name value`
+    options stay as they are. Anything else is left for `check_argv` to refuse."""
+    out, k = [], 0
+    while k < len(argv):
+        a = argv[k]
+        if a in VALUE_FLAGS and k + 1 < len(argv):
+            out += [a, argv[k + 1]]
+            k += 2
+            continue
+        if a and not a.startswith('-') and (os.path.splitext(a)[1].lower() in VIDEO_EXTENSIONS
+                                            or os.path.isfile(a)):
+            a = '--play360=' + a
+        out.append(a)
+        k += 1
+    return out
+
+
+PLAY360_GL_TIMEOUT_S = 10.0   # a new process + one OpenGL context: about a second on a working driver
+PLAY360_GL_CHECK = None       # the function the check process runs (None = gl_view.check_gl; tests set their own)
+
+
+def play360_gl_ready(timeout=None):
+    """Review t5a-s5 m4/m8: moderngl and one OpenGL 3.3 context on the player's adapter, tried in a child process
+    (moderngl and glcontext keep the GIL while a driver hangs, so a thread's limit could not fire); the child is
+    ended when the limit passes. Raises gl_view.GLUnavailable (no moderngl, no GL 3.3, no answer in time).
+    The frozen build needs multiprocessing.freeze_support() first in __main__ (below)."""
+    import multiprocessing
+    from vr360 import gl_view
+    timeout = PLAY360_GL_TIMEOUT_S if timeout is None else timeout
+    mp = multiprocessing.get_context('spawn')
+    recv, send = mp.Pipe(duplex=False)
+    p = mp.Process(target=gl_view.check_gl_child, args=(send, PLAY360_GL_CHECK), name='gl-check', daemon=True)
+    try:
+        p.start()
+    except Exception as e:  # noqa: BLE001 - no check process = no 360 player
+        recv.close()
+        raise gl_view.GLUnavailable('360 player needs OpenGL 3.3: the OpenGL check could not start (%s)'
+                                    % (str(e).splitlines() or [repr(e)])[0][:160]) from None
+    finally:
+        send.close()
+    try:
+        if not recv.poll(timeout):
+            p.terminate()
+            p.join(2.0)
+            raise gl_view.GLUnavailable('360 player needs OpenGL 3.3: the graphics driver did not create a '
+                                        'context within %g s' % timeout)
+        try:
+            kind, text = recv.recv()
+        except (EOFError, OSError):
+            p.join(2.0)
+            raise gl_view.GLUnavailable('360 player needs OpenGL 3.3: the OpenGL check ended without an answer '
+                                        '(exit code %s)' % p.exitcode) from None
+    finally:
+        recv.close()
+    p.join(2.0)
+    if p.is_alive():
+        p.terminate()
+    if kind == 'ok':
+        return text
+    if kind == 'gl':
+        raise gl_view.GLUnavailable(text)
+    raise gl_view.GLUnavailable('360 player needs OpenGL 3.3, not available here (%s)' % text)
+
+
+def play360_option(args, find_ffmpeg=None, probe=None):
+    """`--play360 FILE` is checked here, before the instance guard, adb, USB or the goggles: a missing file,
+    a file that is not a 360 video, or a PC where the player cannot render (no moderngl, no OpenGL 3.3 context
+    within PLAY360_GL_TIMEOUT_S) stops with one line. `args` = `sender_args(...)` (None: no picture session).
+    Returns the probe of the file, or None."""
+    path = getattr(args, 'play360', None)
+    if not path:
+        return None
+    if not os.path.isfile(path):
+        say(f'--play360 {path!r} is not a file: nothing was started')
+        raise SystemExit(2)
+    import eyepiece_pc
+    from vr360 import decode, gl_view
+    try:
+        ffmpeg = (find_ffmpeg or eyepiece_pc.find_ffmpeg)(getattr(args, 'ffmpeg', None))
+        info = (probe or decode.probe)(path, ffmpeg)
+        play360_gl_ready()
+        return info
+    except (decode.Refused, gl_view.GLUnavailable) as e:
+        say(f'{e}: nothing was started')
+        raise SystemExit(2) from None
+
+
+def stream_options(argv):
+    """The launcher arguments the sender gets, each as one `--name=value` (or a bare tuning flag).
+
+    A key without a value, with an empty value or given twice stops here: the launcher checks the same value
+    the sender takes (t2-w r2 M1)."""
+    out, seen, k = [], set(), 0
+    while k < len(argv):
+        a = argv[k]
+        if a in STREAM_VALUE_FLAGS:
+            if k + 1 >= len(argv) or argv[k + 1].startswith('--'):
+                raise SystemExit(f'{a} needs a value: nothing was started')
+            a = f'{a}={argv[k + 1]}'
+            k += 1
+        elif a in VALUE_FLAGS:
+            k += 2
+            continue
+        name = stream_name(a)
+        if name:
+            if not a.partition('=')[2].strip():
+                raise SystemExit(f'{name} needs a value: nothing was started')
+            if name in seen:
+                raise SystemExit(f'{name} is given twice: nothing was started')
+            seen.add(name)
+            out.append(a)
+        elif a in TUNING_FLAGS:
+            out.append(a)
+        k += 1
+    return out
+
+
+def sender_args(argv, options):
+    """The sender's own `parse_args` on the options it will get, before the instance guard, adb, USB or the
+    goggles (t2-w r2 M1): a value the sender refuses (`--fps=33`, `--encoder=x`) stops here, not after the
+    deploy, and the checks below read the parsed values the sender uses. None for modes without a picture."""
+    if any(f in argv for f in NOT_STREAMING):
+        return None
+    import contextlib
+    import io
+    import eyepiece_pc
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            return eyepiece_pc.parse_args(['--source', 'desktop', '--quiet'] + options)
+    except SystemExit:
+        lines = [x for x in err.getvalue().splitlines() if x.strip()]
+        say('%s: nothing was started' % (lines[-1] if lines else 'wrong stream option'))
+        raise SystemExit(2) from None
+
+
+LATPROBE_SESSION_ENV = 'GGL_LATPROBE_SESSION'   # set by tools/latprobe/run_goggles.py; the sender writes it to meta.json
+LATPROBE_NOT_WITH = ('--selfcheck', '--restore-usb', '--scan-report', '--uninstall', *REPORT_FLAGS)
+
+
+def latprobe_options(argv, options):
+    """`(seconds, run dir)` for `--latprobe N --latprobe-dir DIR`, None without them (contract 14).
+
+    Every wrong value stops here with one line, before the instance guard, adb, USB or the goggles: the probe
+    mode is a normal picture session and opens no other path."""
+    vals = {}
+    for o in options:
+        name, _, value = o.partition('=')
+        if name in ('--latprobe', '--latprobe-dir'):
+            if name in vals:
+                raise SystemExit(f'{name} is given twice: nothing was started')
+            vals[name] = value
+    if not vals:
+        return None
+    if len(vals) == 1:
+        raise SystemExit('--latprobe <seconds> and --latprobe-dir <folder> go together: nothing was started')
+    raw = vals['--latprobe']
+    try:
+        seconds = float(raw)
+    except ValueError:
+        raise SystemExit(f'--latprobe needs a number of seconds, not {raw!r}: nothing was started') from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise SystemExit(f'--latprobe needs more than 0 seconds, not {raw!r}: nothing was started')
+    if seconds > LATPROBE_MAX_S:
+        raise SystemExit(f'--latprobe is at most {LATPROBE_MAX_S} seconds (sent.h264 keeps every frame), '
+                         f'not {raw!r}: nothing was started')
+    run_dir = vals['--latprobe-dir']
+    if not run_dir or not os.path.isdir(run_dir):
+        raise SystemExit(f'--latprobe-dir {run_dir!r} is not an existing folder: nothing was started')
+    clash = [f for f in LATPROBE_NOT_WITH if f in argv]
+    if clash:
+        raise SystemExit(f'--latprobe is a picture session and does not go with {clash[0]}: nothing was started')
+    why = run_dir_unwritable(run_dir)
+    if why:
+        raise SystemExit(f'--latprobe-dir {run_dir!r} cannot be written ({why}): nothing was started')
+    return seconds, run_dir
+
+
+LATPROBE_MAX_S = 600                      # sent.h264 grows by every AU (about 3.7 MB/s at 30 Mbit/s)
+LATPROBE_FILES = ('sends.csv', 'pongs.csv', 'frames.csv', 'sent.h264', 'meta.json')   # the sender's RunDirWriter
+WRITE_CHECK = '.ggl_write_check'
+
+
+def run_dir_unwritable(run_dir):
+    """'' when a probe file can be made and removed in `run_dir` and the run files that already exist open for
+    writing (a frames.csv held by Excel fails here, not after the goggles were set up); else the reason."""
+    import secrets
+    try:
+        # unique and O_EXCL: a file of the user is never touched. Not tempfile.mkstemp: on Windows it retries
+        # an access-denied create up to os.TMP_MAX (2**31 - 1) times when os.access says writable (ACL deny).
+        test = os.path.join(run_dir, '%s-%d-%s' % (WRITE_CHECK, os.getpid(), secrets.token_hex(4)))
+        fd = os.open(test, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        try:
+            os.write(fd, b'ok\n')
+        finally:
+            try:
+                os.close(fd)
+            finally:
+                try:
+                    os.remove(test)
+                except OSError as e:     # t2-w r2 m1: the folder is writable; a leftover probe does not stop the run
+                    log_only('latency probe: could not remove the write check file %s (%s: %s)'
+                             % (test, type(e).__name__, e.strerror or e))
+        for name in LATPROBE_FILES:
+            path = os.path.join(run_dir, name)
+            if os.path.exists(path):
+                with open(path, 'ab'):
+                    pass
+    except OSError as e:
+        return '%s: %s' % (type(e).__name__, e.strerror or e)
+    return ''
+
+
+NOT_STREAMING = LATPROBE_NOT_WITH     # modes without a picture session
+
+
+def monitor_option(argv, options, args=None):
+    """An unknown `--monitor` stops here with the monitor list, before the instance guard, adb, USB or the goggles
+    (t2-w r1 M1): a typo must not cost the goggles a service-mode cycle. The check is the sender's own
+    (`autotune.resolve_monitor` via `eyepiece_pc._autotune_monitor`). No monitor list (autotune missing, other OS,
+    DXGI failed): nothing is decided here, the sender keeps its own lookup. `args` = `sender_args(...)`: the
+    value checked is the one the sender's argparse took (t2-w r2 M1)."""
+    if any(f in argv for f in NOT_STREAMING):
+        return                           # no picture session: the report path resolves the monitor itself
+    if args is not None:
+        text = args.monitor
+    else:
+        text = ([o.partition('=')[2] for o in options if o.partition('=')[0] == '--monitor'] or [None])[-1]
+    if text is None or not str(text).strip():
+        return
+    try:
+        import autotune
+        analysis = autotune.analyse()
+        if not isinstance(analysis, dict) or not analysis.get('monitors'):
+            return                       # same guard as the sender's `_autotune_monitor`
+        autotune.resolve_monitor(analysis, text.strip())
+    except Exception as e:  # noqa: BLE001 - autotune failing must not stop the picture; the sender decides
+        if type(e).__name__ != 'MonitorNotFound':
+            return
+        say(str(e))                      # autotune's message carries the monitor list
+        say('Unknown --monitor %r: nothing was started (see --list-monitors).' % text)
+        raise SystemExit(2) from None
+
+
+def tune_before_goggles(options):
+    """`--tune-full` on a stream start: measure here, before service mode, adb or the receiver, and give the
+    sender the options without it, so its plan reads the measured result from the cache. Measuring while
+    the receiver runs would starve the keep-alive (deadman PROGRESS_S) and repeat on every redeploy round."""
+    if '--tune-full' not in options:
+        return options
+    import eyepiece_pc
+    say('Measuring this PC before connecting to the goggles (--tune-full): a marker strip blinks in the '
+        'top-left corner for a few seconds per encoder.')
+    args = eyepiece_pc.parse_args(['--source', 'desktop', '--quiet'] + options)
+    try:
+        import autotune
+        o = autotune.Options(preset=args.preset, monitor=args.monitor, fps=args.fps or None, encoder=args.encoder,
+                             capture=args.capture, **eyepiece_pc.tune_kwargs(autotune, args))
+        p = autotune.plan(autotune.analyse(), o, progress=say)
+        for line in p.messages:
+            log_only(line)
+    except Exception as e:  # noqa: BLE001 - the measurement never stops the picture
+        say('The measurement did not finish (%s: %s); the fixed order is used.' % (type(e).__name__, str(e)[:160]))
+    return [a for a in options if a != '--tune-full']
 
 
 def check_argv(argv):
@@ -172,7 +462,7 @@ def check_argv(argv):
         if a in VALUE_FLAGS:
             k += 2
             continue
-        if a not in FLAGS and not (a.startswith(STREAM_PREFIXES) and '=' in a):
+        if a not in FLAGS and not stream_name(a):
             return a
         k += 1
     return None
@@ -196,6 +486,20 @@ def usage():
             '                            takes their buttons, Back on the goggles stops the picture\n'
             '  --idle-minutes=<m>       dim the picture after it has not changed for m minutes\n'
             '                            (default 10, 0 = never; protects the goggles\' screens)\n'
+            '  --preset latency|fps|quality   automatic tuning goal (default: fps on laptops with two\n'
+            '                            graphics chips, latency elsewhere)\n'
+            '  --monitor <n|name>        which monitor to show (default: the main one)\n'
+            '  --list-monitors           list the monitors and their graphics chip, then exit\n'
+            '                            (no goggles needed, changes nothing)\n'
+            '  --tuning-json             print the automatic tuning as JSON, then exit (no goggles needed)\n'
+            '  --tune-full               measure every encoder path once (slow; draws a marker strip in\n'
+            '                            the top-left corner of the screen)\n'
+            '  --latprobe <s> --latprobe-dir <dir>   latency probe: a normal run that records what it\n'
+            '                            sends into <dir> and stops after <s> seconds (tools/latprobe)\n'
+            '  --play360 <file>          play a 360 video (equirectangular) instead of the screen; the\n'
+            '                            view follows the head. Dropping a video on the program does the same\n'
+            '  --fov360 <deg>            360 player: field of view, 30 to 110 (default 60)\n'
+            '  --predict360-ms <ms>      360 player: head prediction; auto (default), 0 = off, up to 200\n'
             '  --about, --version, --help\n'
             'Free and open source (AGPL-3.0), not affiliated with DJI, provided as is; you use it at your own risk.\n'
             f'How it works and the full terms: {DETAILS}')
@@ -320,6 +624,14 @@ def selfcheck():
     except BaseException as e:  # noqa: BLE001
         ok = False
         print('FAIL  receiver files: %s' % e)
+    if os.name == 'nt':
+        # review t5a-s6 m3: the same OpenGL check process as --play360 (G7 proves the frozen child path with it);
+        # one INFO line, PASS/FAIL unchanged, nothing of USB, adb or the goggles is touched
+        try:
+            gl = 'OpenGL for the 360 player: %s' % play360_gl_ready()
+        except Exception as e:  # noqa: BLE001 - GLUnavailable or anything else: the refusal text, one line
+            gl = 'OpenGL for the 360 player: %s' % (str(e).strip() or repr(e))
+        print('INFO  %s' % ' '.join(gl.split()))
     if os.name == 'nt':
         import device_profiles
         import winpnp
@@ -879,7 +1191,7 @@ def take_instance_guard(argv):
 
 
 def main():
-    argv = sys.argv[1:]
+    argv = dropped_video(sys.argv[1:])   # contract 15: a video dropped on the program plays in 360
     if argv[:1] == ['--bind-winusb']:
         raise SystemExit(bind_winusb_elevated(argv[1:]))
     unknown = check_argv(argv)
@@ -902,11 +1214,24 @@ def main():
     if '--version' in argv:
         say(__version__)
         return
+    options = stream_options(argv)       # a missing value stops here, before anything is started
+    probe = latprobe_options(argv, options)   # contract 14: a wrong probe value stops here too
+    checked = sender_args(argv, options)   # t2-w r2 M1: the sender's own parse, before the goggles
+    monitor_option(argv, options, checked)   # t2-w r1 M1: an unknown --monitor stops here, before the goggles
+    play360_info = play360_option(checked)   # contract 15: no file / not a 360 video stops here, before the goggles
+    if any(f in argv for f in REPORT_FLAGS):   # contract 9: no USB, no adb, no goggles, no elevation
+        if '--tune-full' in argv:        # it starts measuring ffmpeg runs: one copy per PC first
+            take_instance_guard(argv)
+        import eyepiece_pc
+        args = eyepiece_pc.parse_args(['--source', 'desktop', '--quiet'] + options)
+        raise SystemExit(eyepiece_pc.tuning_report(args, out=say) or 0)
     take_instance_guard(argv)            # one copy per PC: decided here, before any USB, adb or goggles contact
     if '--restore-usb' in argv:
         raise SystemExit(restore_usb())
     if '--selfcheck' in argv:
         raise SystemExit(selfcheck())
+    if '--scan-report' not in argv and '--uninstall' not in argv:
+        options = tune_before_goggles(options)   # review bb r1 M1: measure before any goggles contact
 
     import deploy_goggles3 as deploy
     import eyepiece_pc
@@ -945,9 +1270,14 @@ def main():
         say(notices.BUTTONS_EXPERIMENTAL.replace('{issues}', ISSUES).rstrip())
         log_only('goggles buttons: on (--goggles-buttons, bridge -b)')
     stream_args = ['--source', 'desktop', '--keyframe-seconds', '1', '--headtrack', '--quiet']
-    stream_args += [a for a in argv if a.startswith(STREAM_PREFIXES)]
+    stream_args += options
     args = eyepiece_pc.parse_args(stream_args)
+    args.play360_info = play360_info     # contract 15: the sender does not probe the file again
     state = {'n': 0}
+    if probe:                            # the sender runs in this process: GGL_LATPROBE_SESSION reaches it as set
+        log_only('latency probe: stops %g s after the picture, run folder %s, session %s'
+                 % (probe[0], probe[1], os.environ.get(LATPROBE_SESSION_ENV) or '(none: %s not set)'
+                    % LATPROBE_SESSION_ENV))
 
     def on_stats(line):
         state['n'] += 1
@@ -961,6 +1291,12 @@ def main():
         say(READY_STOP_BUTTONS if BUTTONS_FLAG in argv else READY_STOP)
         say()
         log_only('picture confirmed: %s + %s at %d fps' % (capture, encoder, fps))
+        if probe and not state.get('probe_clock'):
+            # contract 14: N s of picture from here; the sender's loop then ends with 'probe done' and returns
+            # normally, so its on_stop and this main()'s finally do the same checked stop as Ctrl+C
+            state['probe_clock'] = True
+            args.latprobe_deadline = time.monotonic() + probe[0]
+            log_only('latency probe: the picture is up, stopping in %g s' % probe[0])
 
     args.on_stats = on_stats
     args.on_picture = on_picture
@@ -1023,11 +1359,14 @@ def stream_rounds(argv, adb, args, deploy, eyepiece_pc):
                 return                                   # main()'s finally: stop_once() does the checked stop
             say()
             say('The connection to the goggles ended (%s).' % e)
-            if '--once' in argv:
+            if '--once' in argv or getattr(args, 'latprobe', 0):   # a probe never measures a second connection
                 return
             say('Leave this window open: the picture comes back by itself when the goggles are there again.')
             time.sleep(3)
         except eyepiece_pc.StreamError as e:
+            if getattr(args, 'play360', None):     # review t5a-s5 m4: the 360 player's own failure text
+                raise Fatal('%s\n  The 360 player stopped on this PC. Try another video file, or update the graphics driver and run this program again.'
+                            % e)
             raise Fatal('%s\n  This PC could not encode the screen. Update the graphics driver and run this '
                         'program again.' % e)
 
@@ -1109,4 +1448,8 @@ def run():
 
 
 if __name__ == '__main__':
+    # first: in the frozen build the OpenGL check process (play360_gl_ready) starts this same exe; there
+    # freeze_support() runs the check and exits, so the child never reaches run() (no launcher, no goggles)
+    import multiprocessing
+    multiprocessing.freeze_support()
     sys.exit(run())

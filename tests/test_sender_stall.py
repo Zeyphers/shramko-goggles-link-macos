@@ -20,31 +20,49 @@ class Receiver:
 
     def __init__(self, life_s):
         self.srv = socket.socket()
-        self.srv.bind(('127.0.0.1', 0))
-        self.srv.listen(1)
-        self.port = self.srv.getsockname()[1]
         self.life_s = life_s
         self.bytes = 0
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        self.stop = threading.Event()
+        try:
+            self.srv.bind(('127.0.0.1', 0))
+            self.srv.listen(1)
+            self.srv.settimeout(0.2)
+            self.port = self.srv.getsockname()[1]
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.srv.close()
+            raise
 
     def _run(self):
-        conn, _ = self.srv.accept()
+        with self.srv:
+            while not self.stop.is_set():
+                try:
+                    conn, _ = self.srv.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    self._receive(conn)
+                return
+
+    def _receive(self, conn):
         conn.settimeout(0.2)
         end = time.monotonic() + self.life_s
-        while time.monotonic() < end:
+        while not self.stop.is_set() and time.monotonic() < end:
             try:
                 b = conn.recv(1 << 16)
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except (ConnectionResetError, ConnectionAbortedError):
+                return
             if not b:
-                break
+                return
             self.bytes += len(b)
-        conn.shutdown(socket.SHUT_RDWR)
-        conn.close()
-        self.srv.close()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=2)
+        assert not self.thread.is_alive(), 'fake receiver thread did not stop'
 
 
 def run_session(monkeypatch, mode, life_s):
@@ -56,8 +74,12 @@ def run_session(monkeypatch, mode, life_s):
                            blind_seconds=1e9, on_stats=lines.append, on_goggles_log=lambda s: None,
                            on_picture=lambda *a: None)
     t0 = time.monotonic()
-    r = ep_pc.session(args, 'ffmpeg', 'ddagrab', 'h264_nvenc', 100)
-    return r, lines, time.monotonic() - t0, rx
+    try:
+        r = ep_pc.session(args, 'ffmpeg', 'ddagrab', 'h264_nvenc', 100)
+        took = time.monotonic() - t0
+    finally:
+        rx.close()
+    return r, lines, took, rx
 
 
 def test_noisy_stderr_does_not_stop_the_picture(monkeypatch):

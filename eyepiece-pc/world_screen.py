@@ -185,11 +185,13 @@ def grab_command(ffmpeg, source, capture, display, fps):
 class WorldSource:
     """Frame source: grab (ffmpeg, yuv4mpeg) -> WorldScreen.warp at `fps` -> the encoder's stdin.
 
-    Same shape as the frame source of the train plan's contract 15: the encoder ffmpeg reads
-    `input_args()` from its stdin, `start(stdin)` begins writing, `stop()` ends. `pose_fn()` returns
-    the newest pose dict (the sender's stats['pose']); a short history of distinct poses is kept here
-    for the prediction. When the grab stops, stdin is closed, so the encoder ends like a capture would.
+    A contract 15 frame source, like vr360.player.Player360: the encoder ffmpeg reads `input_args()` from
+    its stdin, `start(stdin)` begins writing, `capture_time(n)` is the render time of frame n (perf_counter
+    us, for RenderPts), `alive`/`error` report a stopped grab, `status_line()` heads the stats line,
+    `stop()` ends. `pose_fn()` returns the newest pose dict (the sender's stats['pose']); a short history
+    of distinct poses is kept here for the prediction. When the grab stops, stdin is closed, so the encoder ends like a capture would.
     """
+    KEEP = 256                                # render times kept for capture_time()
 
     def __init__(self, screen, grab_cmd, fps, pose_fn, log=print, creationflags=0):
         self.screen, self.grab_cmd, self.fps, self.pose_fn, self.log = screen, grab_cmd, fps, pose_fn, log
@@ -198,12 +200,30 @@ class WorldSource:
         self.poses = []
         self.stop_ev = threading.Event()
         self.grab = None
+        self.quit_requested = threading.Event()   # contract 15; --world has no quit key of its own
+        self.error = None
+        self.info = None
+        self._times, self._n = {}, 0
 
     def input_args(self):
         return ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-video_size', '%dx%d' % (self.screen.out_w, self.screen.out_h),
                 '-framerate', str(self.fps), '-i', 'pipe:0']
 
-    def start(self, stdin):
+    @property
+    def alive(self):
+        return not self.stop_ev.is_set()
+
+    def capture_time(self, n):
+        return self._times.get(n)
+
+    def media_time(self):
+        return 0.0
+
+    def status_line(self):
+        s = self.screen
+        return 'world: mirror' if s.mode == 'mirror' else 'world: %d deg, curve %.2f' % (s.size, s.curve)
+
+    def start(self, stdin, keys=False, pos_s=0.0):
         self.grab = subprocess.Popen(self.grab_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      creationflags=self.creationflags)
         threading.Thread(target=self._read, daemon=True).start()
@@ -234,7 +254,7 @@ class WorldSource:
         finally:
             if not self.stop_ev.is_set():
                 err = (self.grab.stderr.read() or b'').decode('utf-8', 'replace').strip()
-                self.log('world screen: the screen grab stopped%s' % (': ' + err[-300:] if err else ''))
+                self.error = 'the screen grab stopped%s' % (': ' + err[-300:] if err else '')
             self.stop_ev.set()
 
     def _pose_history(self):
@@ -263,7 +283,11 @@ class WorldSource:
                     continue
                 used = p and p['t_dev_us']
                 due = max(due + period, now)
-                stdin.write(self.screen.warp(*got, self._pose_history()).data)
+                picture = self.screen.warp(*got, self._pose_history())
+                self._times[self._n] = time.perf_counter() * 1e6
+                self._times.pop(self._n - self.KEEP, None)
+                self._n += 1
+                stdin.write(picture.data)
         except (OSError, ValueError):
             pass
         finally:
@@ -272,21 +296,6 @@ class WorldSource:
                 stdin.close()
             except OSError:
                 pass
-
-
-class FlvUnits:
-    """Splitter for the sender's encoder_reader: the encoder writes FLV, each access unit comes out the
-    moment it is complete (a raw H.264 stream has no end marker, so a picture would wait for the next)."""
-
-    def __init__(self):
-        from flvdemux import FlvDemuxer
-        self.demux = FlvDemuxer()
-
-    def feed(self, data):
-        return [au for au, _key in self.demux.feed(data)]
-
-    def flush(self):
-        return []
 
 
 KEYS = '  m mirror / fixed in space   r recenter   + / - bigger / smaller   ] / [ more / less curve'

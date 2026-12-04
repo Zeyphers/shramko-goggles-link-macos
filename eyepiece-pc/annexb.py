@@ -60,6 +60,15 @@ class PtsClock:
         self.last = t
         return t
 
+    def at(self, t_us):
+        """pts for a given time in microseconds (a capture time in 1 ms FLV steps): kept unique and
+        strictly increasing, so two pictures stamped in the same millisecond never share a pts."""
+        t = int(t_us)
+        if t <= self.last:
+            t = self.last + 1
+        self.last = t
+        return t
+
 
 def is_idr(au):
     """True if the access unit holds an IDR picture (NAL type 5)."""

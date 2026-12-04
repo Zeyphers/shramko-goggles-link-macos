@@ -26,3 +26,12 @@ Zeyphers' pose prediction: evaluated here only for the world-screen mode (does n
 
 Unverified going in: segment B/C on goggles (bridge was busy during recon), why the GPU-scale variant
 also measured ~300 ms, 165 Hz desktop vs 100 fps step, HEVC on goggles.
+
+## User reports mapped to lanes (lead, 2026-12-03)
+
+| Issue | What the user sees | Lane and stage | Check that closes it |
+|---|---|---|---|
+| #76 | GTX 1060 (one GPU, no second adapter): Uncrashed, Liftoff, TrypFPV "do not run" with the stream, FPV Freerider does | t2-b stage 4 (the game's GPU is the only encoder: plan and message case b), stage 6 (step-down keeps the link when the GPU is full); t2-a capture backend if the cause is exclusive fullscreen | Train G8: one heavy simulator in exclusive fullscreen and in borderless mode with the stream on a one-GPU plan (forced `--encoder h264_nvenc --preset fps`); the report's own log is still missing (asked in the issue) |
+| #77 | "not smooth" at a counter of ~100 fps (TrypFPV) | t2-c: push intervals, repeats and skips in the latprobe summary are the pacing measure (average fps hides bursts); t2-a: FreshQueue drops and the capture path without the pre-filter queue (merged); t2-b: OPEN question for the next wave, stream fps against the monitor refresh rate (a 60 Hz monitor captured at 100 fps gives uneven repeats: the plan may have to pick the rate by `gpu_probe` refresh) | Train G9 goggles: push-interval p95 and repeats per preset recorded; a run with the desktop at 60 Hz next to the 165 Hz run before any claim |
+| #79, #71 | Goggles 3 on 01.00.1300 (Windows) and 01.00.1600 (macOS): root shell in `u:r:su:s0` cannot write `/data/local/tmp`, the watchdog upload is refused, nothing installed | Lane H8 (not started): plan with a device-safety adversary only, after the `avc:` lines of a reporter arrive; nothing in train 2 changes the order "watchdog first" | Reporter's read-only output (asked in both issues) |
+| #78 | Download page "does not open from the USA", "connection is not secure" | Site task (not this repository): the page answers 200 from four US locations; a mistyped host or `www.` reaches the server through wildcard DNS and fails in TLS | `www.` host serves a redirect with a valid certificate; mistyped names fail clearly |

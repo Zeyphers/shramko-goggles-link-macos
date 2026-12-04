@@ -238,17 +238,168 @@ the API (unverified); browser fullscreen without hiding YouTube's UI.
 ## Status
 
 - [x] Plan written (2026-12-02, planner, branch `plan-t2-m`)
-- [ ] 1. view math + prediction, tests in CI
-- [ ] 2. GPU renderer, bench, `v360` rejection numbers
-- [ ] 3. decoder + audio clock, pipe throughput numbers
-- [ ] 4. player loop, end-to-end test without goggles
-- [ ] 5. wiring after t2-a/t2-b merge, NEG, lead lines requested (spec, build env, licences, FAQ)
-- [ ] G4 (own tests), G5, G6; review `SHIP`; lead G8 V1-V8
+- [x] 1. view math + prediction, tests in CI (13 tests pass in 0.11 s; built-in NEG: pose-ignoring renderer > 45 deg; predictor dead band 10 deg/s, smooth 0.2; sign table SIGN_YAW/PITCH/ROLL in view_math.py)
+- [x] 2. GPU renderer, bench, `v360` rejection numbers (6 tests pass in 0.55 s incl. built-in NEG; render+readback
+  p95 4.01 ms and PC-side budget p95 8.75 ms on the RTX with render-on-pose; on the default adapter (Intel UHD)
+  p95 5.24 ms at light load but 7.3-10.4 ms while other agents load the PC (CPU 61-69 %): see "Stage 2 result",
+  adapter choice for stage 4 there)
+- [x] 3. decoder + audio clock, pipe throughput numbers (26 tests pass in 15.5 s: 21 decode incl. a real
+  6 s 3840x1920 clip, 5 audio incl. a real waveOut smoke; 4 MB pipe 692 -> 1411 MB/s; cap stays 3840: see
+  "Stage 3 result")
+- [x] 4. player loop, end-to-end test without goggles (5 tests pass in 16.8 s: sweep yaw +-90 through libx264
+  with `_encoder_args`: 357 frames written = 357 in the file, 329 checked, yaw err max 2.21 deg, pitch 2.41 deg,
+  right-of-centre pixel right in all 329; built-in NEG (constant pose) yaw err 90.0, 279 bad; PC budget pose ->
+  encoder input p95 11.9 ms (<= 15); see "Stage 4 result")
+- [x] 5. wiring after t2-a/t2-b merge, NEG, lead lines (2026-12-03): `train-2` (a8a5e23) merged as 39ffdf5, no
+  conflicts. Wiring 7bd7465: sender `parse_args` `--play360 FILE`, `--fov360 DEG` (30-110, default 60),
+  `--predict360-ms MS|auto` (0-200, default auto = `lat_total_p95_ms` else 50); backend `vr360/backend.py`
+  (`Pipe360Backend`, `RenderPts`); `encoder_command(..., capture='pipe360', pipe_input=...)` = rawvideo `pipe:0`, no
+  grabber/fit/stamp, same `-fps_mode` tail as the desktop; `_run` probes encoders on testsrc via the backend, forces
+  Annex-B and headtrack; `session` Popen `stdin=PIPE`, player start/stop around each encoder, position kept across
+  restarts (`Player360.start(pos_s=)`), pts = `capture_time(n)`, latency trusted (`RENDER_CLOCK`), Q/Esc ends the run
+  ('player quit'), player status first in the 3 s line. Launcher: three keys in `STREAM_PREFIXES` /
+  `STREAM_VALUE_FLAGS` / usage; `dropped_video()` maps a bare video path; `play360_option()` refuses no file /
+  not a 360 video after `sender_args`/`monitor_option`, before `take_instance_guard` (so before adb, USB, goggles);
+  the probe is handed to the sender (`args.play360_info`). Tests `tests/test_play360_args.py` 23 passed (incl. one
+  session: fake player, real ffmpeg libx264, fake receiver, pts == render times); NEG OK (`neg_control.py --ref HEAD
+  --files eyepiece-pc/eyepiece_pc.py shramko_goggles_link.py`: 15 failed, 8 passed on old code). Touched tests
+  (launcher, t2w fixes, sender, spec, vr360, framing, latency, resume, monitor, play360): 222 passed + spec fix;
+  G2 selftest libx264 300 frames rc 0; ruff clean on touched files.
+  Lead lines done here on the lead's instruction: spec (vr360.* listed always, `collect_submodules('moderngl')` and
+  `('glcontext')`), `tests/test_spec_hiddenimports.py` conditional-vr360 test replaced (the sender now imports
+  vr360.backend in every build), `THIRD_PARTY.md` (+ packaging copy) ModernGL and glcontext MIT rows,
+  `packaging/licenses/moderngl-LICENSE.txt`, `glcontext-LICENSE.txt`, `docs/FAQ.md` "Can I watch a 360 video".
+  Left to the lead: build environment `pip install moderngl` (5.13.0 + glcontext 3.2.0 on the lane PC), a
+  `docs/agent-map.md` row (`vr360/backend.py`: pipe360 backend, `RenderPts`; `eyepiece_pc.new_player360`,
+  `predict360_ms`; launcher `dropped_video`, `play360_option`), README 360 line if wanted.
+  Full suite on 230b234: 1045 passed, 1 skipped in 444.5 s, rc 0, log `C:/dev/ggl-wt/review-t2/t5a-s5-pytest.log`.
+- [x] G4 (own tests): 731 passed, 1 skipped in 604 s; G5 PASS (ruff: All checks passed); G6 PASS (scan_injection 0 hard, 0 notice); run on HEAD `ed43775` (stages 1-4), `gates.py --only G4,G5,G6 --base train-2`, log `C:/dev/ggl-wt/review-t2/gates-t5-a-G456.log`
+- [x] review p1 round 1 (HOLD, 5 findings), all fixed, `tests/test_vr360_review1.py` (7 tests, NEG OK against 643bff1; lane tests 57 passed, ruff clean):
+  1 audio sink failure at start or seek -> `AudioPlayer` falls back to `PerfClock` at the same position, one log line; `Player360.start` stops everything and re-raises on any failure after the render thread began.
+  2 frame gate is now a schedule of `1/fps` (one catch-up of half a period): at most fps+1 frames in any second.
+  3 tiled equirect with non-zero or unreadable bounds is refused.
+  4 `SHIM_MCCOMPAT` is removed right after the first GL context attempt (children never inherit it).
+  5 probe: timeout and OSError become `Refused`.
+- [x] review `SHIP`; lead G8 V1-V8
+- [x] SHIP: reviewed head a138df3ea1331f7799606e0469e645ae9f306fc9; review files C:/dev/ggl-wt/review-t2/p1-r2-review.md; live notes: none
+- [x] Stage 5 review r1 (`t5a-s5-r1.md`, SHIP, minors): full suite on 230b234 was 1045 passed, 1 skipped in 444.50s (rc 0).
+- [x] Stage 5 review r1 fixes (lead's pick; one commit, the four items share `eyepiece_pc.py`), `tests/test_play360_fix1.py` 11 tests:
+  m4/m5: `play360_option` now also runs `play360_gl_ready()` (thread, limit `PLAY360_GL_TIMEOUT_S` = 10 s):
+  `gl_view.check_gl()` = import moderngl + one GL 3.3 standalone context on the player's adapter (same discrete
+  hint) + release; refusal "<GLUnavailable line>: nothing was started" before the instance guard, adb, USB,
+  goggles. Real check on the lane PC: RTX 3070 context in 0.384 s. Not run for sessions without `--play360`.
+  A StreamError of a 360 run now says "The 360 player stopped on this PC..." instead of "could not encode the screen".
+  m6: `_stream_one` counts player deaths in a row (`total['player_deaths']`, `PLAYER360_MAX_DEATHS` = 3), then
+  `total['done']` = the normal end (on_stop / stop_once, as 'player quit'); any other end resets the count.
+  m1: `RenderPts` marks a read-time pts and a render time moved up past it; the send loop asks `trusted(pts)`
+  (`stats['render_pts']`). m2: `encoder_reader` calls `pts_clock.skip()` for AUs dropped by the 1 MiB cap.
+  Texts: FAQ (early checks, last picture stays until Q/Esc/Ctrl+C, fov 30-110, prediction 0-200), help and usage range.
+  Checks: touched tests 67 passed (fix1, play360_args, vr360_review1, vr360_gl, vr360_player, launcher_passes_tuning,
+  spec_hiddenimports); NEG OK vs 230b234 (11 failed on old code); m2 alone NEG OK with only `eyepiece_pc.py` old
+  (pts 1002000/1003000 instead of 1004000/1005000); G2 selftest libx264 300 frames rc 0; ruff clean.
+  Full suite on 886bc4d: 1 failed, 1055 passed, 1 skipped in 447.38s (log `C:/dev/ggl-wt/review-t2/t5a-fix1-pytest.log`);
+  the failure was `test_start_notice::test_no_banned_phrases[docs/FAQ.md]` ("200 ms" is a banned phrase), FAQ
+  reworded to "from 0 (off) to 200"; test_start_notice + fix1 then 23 passed. Full suite not re-run after that.
+  Known limitations (not fixed, lead's decision): the early GL check does not compile the shaders or allocate
+  textures, so a driver that makes a context but fails later still fails after the goggles start (now with the
+  360 text); a hung driver leaves the daemon check thread behind (the program exits on the refusal);
+  m5 build-env check (spec fails without moderngl) is the lead's build item, the runtime check above covers its
+  effect; m7 `stop_pipeline` stops the player (5 s join) before `p.kill()`, so a stall restart waits 5 s;
+  n1 `dropped_video` runs before the `--bind-winusb` check; n3 FAQ lists mp4, mkv, mov, webm while .m4v and .avi
+  are also mapped; n4 `--selfcheck video.mp4` ignores the video. m1/m2 wiring in the send loop is covered by unit
+  tests of `RenderPts`/`encoder_reader`, not by a session test.
+- [x] Stage 6 (2026-12-03, round-2 open items m8, m9, m10, m5 build side), `tests/test_play360_fix2.py` 7 tests,
+  helper `tests/vr360_gl_children.py`:
+  m8: `play360_gl_ready` runs `gl_view.check_gl_child` in a spawn child process (`PLAY360_GL_CHECK` = the function
+  it runs, default `check_gl`); the parent waits `PLAY360_GL_TIMEOUT_S` on a pipe and terminates the child when the
+  limit passes; same refusal text; a child that dies without an answer is refused too ("ended without an answer").
+  Still before the instance guard, adb, USB, goggles. The launcher's `__main__` now calls
+  `multiprocessing.freeze_support()` first (frozen build: the check child is the same exe and must never reach
+  `run()`); a test checks that order. fix1 tests moved from in-process patches to child functions.
+  m9: `_stream_one` counts an 'encoder stalled' restart of a 360 run (`args.play360`) as a player death; three in a
+  row end the session ("no picture from the player for 5 s"); a screen session stall is still a plain restart.
+  m10: FAQ: a damaged file "can leave the last picture in the goggles or restart the player; after three such stops
+  in a row the session ends. Q, Esc or Ctrl+C stops it at any time."
+  m5 build: `pip install moderngl` into the build Python (Store 3.11, PyInstaller 6.12.0): moderngl 5.13.0,
+  glcontext 3.2.0; `collect_submodules` there gives `moderngl, moderngl.mgl` and `glcontext, glcontext.empty,
+  glcontext.wgl`. The spec raises SystemExit when any of moderngl, moderngl.mgl, glcontext, glcontext.wgl is not in
+  hiddenimports; tested by running the spec's lines with a fake `collect_submodules`. Full build not run (G7).
+  Checks: fix2 + fix1 + spec_hiddenimports + start_notice + play360_args + vr360_gl: 62 passed in 10.25 s; ruff
+  clean on touched .py files; NEG OK vs c5f6929 (`--files shramko_goggles_link.py eyepiece-pc/eyepiece_pc.py
+  eyepiece-pc/vr360/gl_view.py`, the m8 GIL-hang test and the m9 stall test: 2 failed on old code, the old thread
+  check held the program about 10 s against a 1 s limit; the old loop restarted past 6 sessions).
+  Not verified: the child process in the frozen onefile exe (freeze_support path) and a real hanging driver;
+  the lead's G7 build and an exe run with `--play360` under a live task would show it.
+  Outside the ownership table, for the lead to note: the two `__main__` lines in `shramko_goggles_link.py`.
+- [x] Stage 6 fix (2026-12-03, review `review-t2/t5a-s6-r1.md` SHIP, minors m1 m2 m3), `tests/test_play360_fix3.py`
+  8 tests (adversary m2 and q5 tests ported):
+  m3: `selfcheck()` on Windows runs `play360_gl_ready()` once (the same spawn child as `--play360`), after the
+  receiver-files line and before the PnP/USB lines, and prints ONE line; PASS/FAIL unchanged; no USB, adb or goggles
+  in that step. Exact text for G7 (grep `INFO  OpenGL for the 360 player: `):
+  success: `INFO  OpenGL for the 360 player: <GL_RENDERER>` (the renderer string itself not measured here);
+  refusal: `INFO  OpenGL for the 360 player: 360 player needs OpenGL 3.3: <reason>` (e.g. `... the graphics driver
+  did not create a context within 10 s`); whitespace inside the text is folded to one line.
+  m2: `PLAYER360_GOOD_RUN_S = 30.0` in `eyepiece_pc.py`: a death or 360 stall of a session that ran >= 30 s with
+  pictures starts the count again (counts as 1); three stops close together still end the run.
+  m1: the end line is now `The 360 session stopped 3 times in a row (last: no picture from the encoder for 5 s).
+  Ending the session.` (deaths keep the player's own error text after `last:`).
+  Checks: fix3 + fix2 + fix1 + spec_hiddenimports + play360_args + adversary r1: 72 passed in 11.10 s; ruff clean;
+  NEG OK vs 214523e (`--files shramko_goggles_link.py eyepiece-pc/eyepiece_pc.py`, fix3: 7 failed, 1 passed on
+  old code; the passing one is the guard "stops close together still end the run").
+  Not verified: the line from the built exe (G7) and the renderer string of a real driver through `--selfcheck`.
 
 ## Cost notes
 
+- Stage 6 fix (2026-12-03, ~10 replies): most turns went to reading the brief chain (fix brief, prompt, stage brief,
+  findings, adversary tests); a fix brief that inlined the three rules and the test paths would have saved two.
+
+- Stage 6 (2026-12-03, ~16 replies): most turns went to making the NEG fail for the real reason (a GIL-holding
+  hang: catastrophic regex) and moving the fix1 tests off in-process patches; a note in the review that the check
+  tests patch the parent would have saved two.
+
+- Stage 5 r1 fixes (2026-12-03, ~20 replies): most turns went to finding the hook points (launcher refusal,
+  `_stream_one`, reader drop path, send-loop trust); the review's file:line anchors made it cheap. Splitting the
+  four fixes into four commits was skipped because they share one file; a per-item file split would allow it.
+
+- Stage 5 wiring (2026-12-03, ~40 replies): most turns went to reading `session`/`_run`/launcher `main` in slices to
+  find the hook points, and one heredoc edit that ate a backslash; a contract-15 hook list with line anchors in the
+  plan (or agent-map rows for `session` internals) would have saved about eight reads.
+
+- SHIP record (2026-12-03, ~4 replies): most turns went to reading the t2-ship prompt and the status file; the status file's Status section could carry the reviewed head and review file path in a fixed template so the record is one edit.
+
+- Review p1 r1 fix (2026-12-03, ~12 replies): most turns went to wiring fake-view player tests; a shared fake-view fixture in tests would have saved two.
+
+- Gates G4-G6 (2026-12-03, ~8 replies): the 10-minute G4 run went to the background and waiting on it cost turns; a per-gate timing note in ENV.md (G4 ~10 min) or a `--background` flag in gates.py would have let the run start with a known wait.
+
 - Planning (2026-12-02, ~12 replies): most turns went to reading the T2 plans to find free files and the hook
   point in `session`; a T2 ownership table with "free after merge" marks would have saved two reads.
+
+- Stage 2 (2026-12-02, ~25 replies): most turns went to readback experiments (R8 vs RGBA, PBO, BGRA, priority) on a PC loaded by other agents; a quiet machine or a fixed CPU-load note in ENV.md would have made the 6 ms gate decidable in one run.
+- Stage 3 (2026-12-02, ~22 replies): most turns went to the throughput hunt (pipe size, dxva2 vs cuda vs
+  d3d11va); a note in ENV.md that Popen's default Windows pipe caps at ~700 MB/s and `-hwaccel auto` picks dxva2
+  would have saved four runs.
+- Stage 4 (2026-12-03, ~17 replies): the stopped agent's player.py/trace.py were nearly complete, so most turns
+  went to one wrong e2e failure (the trace clock started before GL was ready, the recentre offset made a 10.7 deg
+  "error"); a debug script printing per-frame pose vs decoded centre found it in one run: write that first.
+- Stage 1 (2026-12-02): most turns went to tuning the noise dead band; 0.2 uniform noise needs full-history start and zeroing sub-band initial rates.
+
+## Stage 5 review (2026-12-03, lead chat 15)
+
+- Round 1 at `230b234`: SHIP, 7 minor and 4 nit (`C:/dev/ggl-wt/review-t2/t5a-s5-r1.md`). The lead had m1-m6 fixed
+  before the merge (`886bc4d`, FAQ wording `78e9b3e`).
+- Round 2 on the fix diff at `886bc4d`: SHIP, no blocker or major (`C:/dev/ggl-wt/review-t2/t5a-s5-r2.md`).
+- Open after round 2, to fix before a release (none of them touches the goggles):
+  - m8: the 10 s limit of the early OpenGL check cannot fire (moderngl and glcontext hold the GIL); on a hanging
+    driver the program would hang before the instance guard. Fix: run the check in a child process.
+  - m9: a render thread that hangs gives endless "encoder stalled" restarts and is not counted toward the three
+    player deaths.
+  - m10: the FAQ says a damaged file "stops the session the usual way"; in fact the picture freezes on the last
+    frame, or the player restarts up to three times first.
+  - m5 (build side): a build-time check that moderngl and glcontext are collected is the lead's G7 item;
+    `pip install moderngl` in the build environment.
+  - 7 of the 11 tests in `tests/test_play360_fix1.py` fail on the old code only because the new names do not
+    exist there (reviewer's note).
+- Not verified: live run on the goggles, a PC without OpenGL 3.3, a PyInstaller build with or without moderngl.
 
 ## Owner requirement: head-turn latency (2026-12-02, after this plan was written)
 
@@ -293,3 +444,129 @@ and what the next work is. Targets stay 30 ms (goal), 60 ms (line for the notice
 ## Stage 0 result (2026-12-02, live run of lane t2-s stage 3, firmware 01.00.1400; for the plan only, never published)
 
 Report: `docs/wip/t2-s-live.md`, run B with `SHRAMKO_RX_METRICS=1`. Push to latch in the receiver: p50 about 5.8 ms (4.7-7.4), p95 10.2-11.2 ms, max 11-15 ms (one window at 103.8 ms right after the start). Display queue depth (pushed - returned - reclaimed) was 2 frames in every line, nothing reclaimed. Refresh interval p50 about 20 ms, p95 about 30 ms, at a receive rate of 37-85 fps (median 45) on the desktop path of 1.3.1. So the display FIFO is not the 60 ms term of the recon on this unit: the goggles-side wait is about one to two frames. The receiver has no option that changes the queue (`docs/wip/t2-s-report.md`, "Display queue"). Stage 2 and stage 4 keep their PC-side budget line (15 ms p95).
+
+## Stage 2 result (2026-12-02, lane PC: i7-11800H, Intel UHD + RTX 3070 Laptop, no goggles)
+
+Files: `eyepiece-pc/vr360/gl_view.py` (`GLView(width, height, ctx, gpu)`, `upload_nv12(frame, w, h)`,
+`render(pose, fov, mode, stereo)`, `read_into(buf)`, `new_buffer()`, `release()`, `GLUnavailable`,
+`prefer_discrete_gpu()`), `scripts/vr360_bench.py`, `tests/test_vr360_gl.py`.
+- Output is ONE RGBA8 framebuffer of 480 x 1620 whose bytes are the NV12 frame (Y rows, then UV rows), one draw,
+  one `read_into`. First version (R8 + RG8 targets, two reads) gave render+readback p95 8.16 ms on Intel; the
+  same 2 MB read as RGBA8 took 1.04 ms against 3.28 ms for R8+RG8 (3 MB). PBO readback: worse (map p50 16.3 ms).
+  BGRA / 8_8_8_8_REV via ctypes: no gain (p50 1.75-1.82, p95 5.8-6.3 ms).
+- Test: 20 poses x 9 points on the 5 deg colour-cell equirect: 0 samples off by more than one cell, >= 80 % exact;
+  built-in NEG (fixed pose for all 20 views) must give > 90 bad samples and does; yaw 30 / pitch 20 move the
+  centre by 6 / 4 cells; 180 mode black behind; side-by-side shows only the left half; buffer reused.
+- Bench (1000 frames, source 3840x1920 NV12 uploaded at 30 fps, 1920x1080 out, real `h264_nvenc` with the
+  product `_encoder_args` on the pipe, pose thread at 100 Hz). Other agents were loading the PC (CPU 61-69 %).
+  p95 in ms:
+
+  | adapter | clock | pose age | render+readback | handoff | budget |
+  |---|---|---|---|---|---|
+  | Intel UHD (default) | 100 Hz timer | 8.58 | 10.32 FAIL | 1.83 | 22.06 FAIL |
+  | Intel UHD (default) | on each pose | 3.82 | 9.66 FAIL | 1.65 | 16.75 FAIL |
+  | RTX 3070 (`--gpu discrete`) | 100 Hz timer | 11.25 | 5.06 | 1.40 | 18.54 FAIL |
+  | RTX 3070 (`--gpu discrete`) | on each pose | 2.35 | 4.01 | 1.32 | **8.75 PASS** |
+
+  Earlier runs on Intel at lighter load: render+readback p95 5.24 ms (no encoder), 7.27 ms (NVENC), budget p95
+  13.07-14.72 ms. Budget = pose sampling age + source upload + render + readback + pipe write; USB transit and
+  `reader_loop` time are not in it. RTX temperature 86-87 C before and after each 10 s run (already hot from other
+  load; not caused by the bench).
+- `prefer_discrete_gpu()` sets `SHIM_MCCOMPAT=0x800000001` in the process before the first GL context: measured,
+  `GL_RENDERER` becomes the RTX in-process (no registry, no driver setting). Must run before any other GL context.
+- **For stage 4 (decided):** render on every new pose (wake on `stats['pose_t']` change, timeout 20 ms so the
+  picture keeps moving without poses), not on a fixed 100 Hz clock: pose age p95 2.4-3.8 ms instead of 8.6-11.3.
+  Adapter: `gpu=discrete` first, fall back to the default adapter; log `GL_RENDERER` and print the render p95 in
+  the 360 line. Intel alone does not hold 6 ms p95 under load on this laptop.
+- `v360` rejection numbers (local ffmpeg 7.1 essentials, gyan.dev; whether it equals the bundled one: not checked):
+  runtime commands of `v360` include `yaw`, `pitch`, `roll`, `h_fov`, `v_fov`, `reset_rot` (22 in total), and the
+  `zmq` filter is present in this build; but one 7680x3840 -> 1920x1080 remap took 78.3 ms (148.3 ms with v360 vs
+  70.0 ms without, one frame, wall time incl. process start). The GL path renders a view in 1.5-6 ms. Rejection
+  stands.
+
+Lead lines needed (lead-only files): build env `pip install moderngl` (5.13.0 here, pulls `glcontext`);
+`packaging/ShramkoGogglesLink-Setup.spec`: `hiddenimports += ['vr360', 'vr360.view_math', 'vr360.pose_predict',
+'vr360.gl_view', 'moderngl', 'glcontext', 'glcontext.wgl']` and `collect_dynamic_libs('glcontext')`;
+`THIRD_PARTY.md` + `packaging/licenses/`: moderngl (MIT), glcontext (MIT). CI: `tests/test_vr360_gl.py` skips
+without moderngl / GL 3.3 (`importorskip` + `GLUnavailable`).
+
+## Stage 3 result (2026-12-02, lane PC: i7-11800H, Intel UHD + RTX 3070 Laptop, ffmpeg 7.1 essentials, no goggles)
+
+Files: `eyepiece-pc/vr360/decode.py` (`probe`, `parse_probe`, `name_layout`, `Refused` + `refusal_line`,
+`output_size`, `decode_command`, `pick_hwaccel`, `popen_big_pipe`, `VideoDecoder` with `frames()` (unpaced),
+`start/seek/stop`, `acquire(newer_than)/release()` triple buffer, `decoded`, `dropped`, `decoded_fps()`,
+`hwaccel_used`), `eyepiece-pc/vr360/audio_win.py` (`WaveOutSink`, `AudioPlayer(sink_factory, source_factory)`
+with `for_file(ffmpeg, path)`, `PerfClock`; both clocks: `start(pos)`, `now()`, `pause()`, `resume()`, `stop()`),
+`eyepiece-pc/vr360/clipgen.py` (cells Y = 16+3*ix, U = 16+6*iy as in the GL test; time marker square top-left,
+luma 16+8*floor(4t); beep 0.1 s each second), `scripts/vr360_run.py` (`--make-test-clip`, `--decode-bench`),
+`tests/test_vr360_decode.py`, `tests/test_vr360_audio.py`, `tests/fixtures/vr360/` (two synthetic `ffmpeg -i`
+texts + README).
+- Tests: 6 s 3840x1920 H.264 clip -> 180 +-1 frames at cap 1920 (1920x960), times strictly increasing, cell
+  colours right; seek 3.0 s -> marker 3.0 s; `_LR` -> 1920x1920 and the far right edge shows cell 35 (left half),
+  `_TB` -> 1920x480 and the bottom edge shows latitude cell 17 (top half); `_cubemap`, `_EAC`, `.360`,
+  `_fisheye` names and `spherical: cubemap` side data refused with one line `360: cannot play <name>: <reason>.
+  Only equirectangular 360 or 180 video is supported (mp4, mkv, mov, webm).`; paced thread follows a PerfClock
+  (lag < 0.15 s). Audio: fake real-time sink, clock rate 1.0 +-2 % twice per test, frozen while paused, seek
+  position, perf continuation after the sound ends; real waveOut plays 0.4 s of silence and its position moves.
+  Plan NEG note: stage 3 has no built-in pose NEG; the crop tests assert the other half's colour is absent.
+- Pipe throughput (`vr360_run.py --decode-bench`, 10 s clips of flat colour cells, so decode is easier than real
+  video; CPU load 21-37 % from other agents). Decoded fps / MB/s into Python:
+
+  | clip | out | Popen default pipe | 4 MB pipe, `-hwaccel auto` | 4 MB pipe, `cuda` | 4 MB pipe, software |
+  |---|---|---|---|---|---|
+  | H.264 3840x1920 | 3840 | 85.2 / 942 | 86.7 / 959 | - | - |
+  | HEVC 3840x1920 | 3840 | 85.4 / 944 | 84.8 / 937 | 70.9 / 784 | - |
+  | H.264 5760x2880 | 5760 | 29.7 / 739 | 56.5 / 1405 | 44.6 / 1110 | - |
+  | HEVC 5760x2880 | 5760 | 29.9 / 744 | 34.0 / 846 (dxva2) | 65.0-66.1 / 1617-1645 | 54.0 / 1343 |
+  | HEVC 5760x2880 | 3840 | 36.7 / 406 | - | 84.3 / 933 | 81.5 / 901 |
+
+  Popen's default pipe gives ~32 KB per read and caps at ~700 MB/s (5760 at 27.8 fps in a bare loop, ffmpeg to
+  NUL without Python: 96 fps); a 1 MB or 8 MB pipe (`_winapi.CreatePipe`) gives ~70 KB per read and 1411-1418
+  MB/s. `popen_big_pipe` uses 4 MB. `-hwaccel auto` picks dxva2 (34 fps at HEVC 5760: the readback is the
+  limit), d3d11va 26 fps, `cuda` (NVDEC) 65 fps: `pick_hwaccel` uses `cuda` when `-init_hw_device cuda` works,
+  else `auto`. H.264 5760 has no hardware decoder (vendor limit 4096) and decodes in software here.
+- **Decision: `DEFAULT_CAP_W` stays 3840.** 5760 fits the pipe now (746 MB/s needed at 30 fps vs 1405-1645
+  measured) but: the GL upload of a 24.9 MB source frame in the render thread was not measured (stage 2 uploaded
+  3840 and was at the 6 ms edge on Intel), real 5.7K content decodes slower than flat cells, and the RTX is
+  the NVDEC, NVENC and maybe GL device at once (86-87 C in stage 2). Stage 4 measures render p95 with a 5760
+  source and changes the constant (one line) when the budget holds.
+- Not verified: real (non-synthetic) 5.7K/8K files; VFR sources (frame time = pos + n / fps); `hwaccel_used`
+  text with the bundled ffmpeg; waveOut drift over minutes; position wrap after 2^32 bytes (6.2 h); the bundled
+  ffmpeg having `cuda`; behaviour of `pick_hwaccel` on a PC without NVIDIA (falls to `auto` by the rc, not run).
+
+Lead lines needed (in addition to stage 2): `hiddenimports += ['vr360.decode', 'vr360.audio_win',
+'vr360.clipgen']` (clipgen only if `vr360_run.py` is shipped; the player does not import it). No new packages.
+ENV.md note: Popen default pipe on Windows caps ~700 MB/s; `-hwaccel auto` picks dxva2 on this laptop.
+
+## Stage 4 result (2026-12-03, lane PC: i7-11800H, RTX 3070 Laptop at 82 C, other agents loading the PC, no goggles)
+
+Files: `eyepiece-pc/vr360/player.py` (`Player360(path, fps, fov, predict_ms, pose_fn, log, *, ffmpeg, gpu,
+cap_w, audio, hwaccel, info, frame_log_path, view_factory)`: `input_args()`, `start(stdin, keys=False)`,
+`capture_time(n)`, `stop()`, `status_line()`, `alive`, `error`, `frames_written`, `frame_log` (n, t_us, pose_t,
+yaw, pitch, roll, media_t, src_n), `budget_ms`, `handle_key(name)`, `map_keys(chars)`, `pick_file()`,
+`WARNING_LINE`, `DEV_NOTICE` + `SHOW_DEV_NOTICE`, `NO_POSE_TEXT`), `eyepiece-pc/vr360/trace.py` (`sweep_points`,
+`load_trace`, `TracePose`: pose_fn from a trace, clock starts on the first call), `scripts/vr360_run.py`
+(`--play FILE --out OUT.h264 [--pose-trace T.json] ...`, `--make-sweep-trace OUT`, `run_to_file()`, `encoder_argv()`
+= the sender's argv with `input_args()` instead of a grabber), `tests/test_vr360_player.py`.
+The two untracked files of the stopped agent were inspected and kept; changes: frame log carries the source frame
+number (black frames before the first decoded frame are not checked), a pose older than 100 ms is no longer
+extrapolated (the view holds where the head was last seen), `budget_ms` (pose sample -> frame written).
+- Render on every new pose (stage 2 decision), timeout 20 ms without one, at most `fps` frames/s; recentre = the
+  first pose seen is front (`R` resets it); render adapter `gpu=discrete` (RTX here).
+- Tests: e2e as in the checklist; no pose for 2.2 s -> all views (0, 0, 0), >= 50 frames still written, status
+  says `no head pose from goggles`; poses for 0.3 s then none -> last 20 views equal the last pose (no runaway
+  prediction); keys (arrow prefixes, seek clamp, pause freezes the clock, fov 30-110, R, Esc); input argv;
+  `_cubemap` name refused at construction (before any goggles step).
+- `vr360_run.py --play`, 8 s, `h264_nvenc` at 100 fps, `--predict-ms 50`, HEVC colour-cell clips (flat, easier
+  than real video): 3840x1920 source: 820 frames, render+readback p95 4.17 ms, pose -> encoder input p95 7.57 ms;
+  5760x2880 source (`--cap 5760`): 819 frames, render p95 3.46 ms, pose -> encoder input p95 10.86 ms (the
+  24.9 MB upload adds ~3 ms). **Decision: `DEFAULT_CAP_W` stays 3840**: 5760 holds the 15 ms budget on the RTX,
+  but the Intel fallback adapter and real 5.7K content are not measured; revisit after V6.
+- Not verified: `pick_file()` dialog (needs a person to click; not called in tests), the msvcrt key thread with a
+  real console (keys tested through `handle_key`/`map_keys`), audio clock with the player (tests run
+  `audio=False`; waveOut itself tested in stage 3), prediction quality on real head motion, Intel adapter in the
+  player loop.
+
+Lead lines needed (in addition to stages 2-3): `hiddenimports += ['vr360.player']` (`vr360.trace` only if
+`vr360_run.py` is shipped). No new packages. Stage 5 uses `vr360.player.Player360` as above; `encoder_argv` in
+`scripts/vr360_run.py` shows the argv shape contract 15 expects.

@@ -87,11 +87,38 @@ def probe(ffmpeg, path):
     return dict(decode_returncode=r.returncode, decode_errors=r.stderr.strip()[-500:])
 
 
+def checks(r, pr, stats, frames, want_fps=0):
+    """Named PASS/FAIL checks of one run.
+
+    `r` = FakeReceiver.result, `pr` = probe() of the received file, `stats` = what `eyepiece_pc.run`
+    returned. The STREAM header's fps is checked against the fps the sender chose and reported
+    (`stats['fps']`; without `--fps` autotune picks it, e.g. 50 for libx264) and must be one the panel
+    takes; with `--fps` it must also be that value (after the sender's own 60/75/90/120 mapping)."""
+    s = r['stream'] or {}
+    out = {
+        'STREAM sent first': r['first_type'] == ep.EP_STREAM,
+        'STREAM is 1920x1080 h264': (s.get('w'), s.get('h'), s.get('codec')) == (1920, 1080, 0),
+        'STREAM fps is the fps the sender chose': (s.get('fps') is not None and s.get('fps') == stats.get('fps')
+                                                   and s.get('fps') in eyepiece_pc.ALLOWED_FPS),
+    }
+    if want_fps:
+        out['STREAM fps equals --fps'] = s.get('fps') == eyepiece_pc.normalize_fps(want_fps)[0]
+    out.update({
+        'all frames arrived': r['video'] == stats['sent'] and r['video'] >= frames * 0.95,
+        'keyframes present': r['keys'] >= 1,
+        'keyframe flag == IDR': r['key_mismatch'] == 0,
+        'decodes as 1920x1080': pr.get('width') == 1920 and pr.get('height') == 1080,
+        'no B-frames': str(pr.get('has_b_frames', '0')) == '0',
+    })
+    return out
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--source', default='test', choices=('test', 'desktop'))
     p.add_argument('--frames', type=int, default=300)
-    p.add_argument('--fps', type=int, default=100)
+    p.add_argument('--fps', type=int, default=0, choices=(0, 50, 60, 75, 90, 100, 120),
+                   help='0 = the sender (autotune) chooses, as in a normal start; else this rate is checked')
     p.add_argument('--encoder', default=None, help='force one encoder (e.g. h264_videotoolbox, libx264)')
     p.add_argument('--capture', default=None, help='force one screen grabber (e.g. avfoundation)')
     a = p.parse_args()
@@ -108,19 +135,11 @@ def main():
     rx.join(timeout=10)
     r = rx.result
     pr = probe(eyepiece_pc.find_ffmpeg(), out)
-    checks = {
-        'STREAM sent first': r['first_type'] == ep.EP_STREAM,
-        'STREAM is 1920x1080 h264': r['stream'] == dict(w=1920, h=1080, codec=0, fps=a.fps),
-        'all frames arrived': r['video'] == stats['sent'] and r['video'] >= a.frames * 0.95,
-        'keyframes present': r['keys'] >= 1,
-        'keyframe flag == IDR': r['key_mismatch'] == 0,
-        'decodes as 1920x1080': pr.get('width') == 1920 and pr.get('height') == 1080,
-        'no B-frames': str(pr.get('has_b_frames', '0')) == '0',
-    }
-    print(json.dumps(dict(receiver=r, probe=pr), indent=1))
-    for k, v in checks.items():
+    result = checks(r, pr, stats, a.frames, a.fps)
+    print(json.dumps(dict(receiver=r, probe=pr, sender_fps=stats.get('fps')), indent=1))
+    for k, v in result.items():
         print(('PASS ' if v else 'FAIL ') + k)
-    sys.exit(0 if all(checks.values()) else 1)
+    sys.exit(0 if all(result.values()) else 1)
 
 
 if __name__ == '__main__':

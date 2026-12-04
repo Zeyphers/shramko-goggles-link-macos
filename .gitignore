@@ -28,3 +28,4 @@ mac/__pycache__/
 
 # Claude Code worktrees
 .claude/worktrees/
+tools/latprobe/runs/

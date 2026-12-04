@@ -33,8 +33,8 @@ class Receiver:
         conn, _ = self.srv.accept()
         conn.settimeout(0.2)
         rd = ep.Reader()
-        end = time.monotonic() + self.life_s
-        while time.monotonic() < end:
+        end = time.perf_counter() + self.life_s
+        while time.perf_counter() < end:
             try:
                 b = conn.recv(1 << 16)
             except socket.timeout:
@@ -43,7 +43,7 @@ class Receiver:
                 break
             if not b:
                 break
-            now = time.monotonic()
+            now = time.perf_counter()
             for mtype, flags, payload in rd.feed(b):
                 if mtype == ep.EP_VIDEO:
                     kind = 'dark' if b'DARKFRAME' in payload else ('key' if flags & ep.EP_FLAG_KEY else 'p')
@@ -57,17 +57,17 @@ class Pause:
     """Stands in for IdleWatch / HealthMonitor: paused between two times after the start."""
 
     def __init__(self, start_s, end_s):
-        self.t0 = time.monotonic()
+        self.t0 = time.perf_counter()
         self.start_s, self.end_s = start_s, end_s
         self.health = 'ok'
         self.ended_at = None
 
     @property
     def paused(self):
-        dt = time.monotonic() - self.t0
+        dt = time.perf_counter() - self.t0
         on = self.start_s <= dt < self.end_s
         if not on and dt >= self.end_s and self.ended_at is None:
-            self.ended_at = time.monotonic()
+            self.ended_at = time.perf_counter()
         return on
 
     def poll(self, now=None):

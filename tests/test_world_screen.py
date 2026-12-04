@@ -1,10 +1,11 @@
 """Fixed-in-space screen (eyepiece-pc/world_screen.py): geometry, prediction, recenter, mirror,
 the frame source between two real ffmpegs, the --world option, and a loopback stream through the
 real sender. No goggles needed."""
-import argparse
+import io
 import math
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -99,7 +100,7 @@ def test_world_option_is_off_by_default():
     a = eyepiece_pc.parse_args(['--world', '--world-size', '70', '--world-curve', '0'])
     assert a.world_screen.size == 70 and a.world_screen.curve == 0 and a.world_screen.mode == 'world'
     if eyepiece_pc.IS_MAC:     # VideoToolbox's frame delay would lag the head: x264 at 100 unless chosen
-        assert (a.encoder, a.fps, a.x264_threads, a.mbit) == ('libx264', 100, 6, 80)
+        assert (a.encoder, a.fps, a.x264_threads, a.mbit, a.framing) == ('libx264', 100, 6, 80, 'flv')
         b = eyepiece_pc.parse_args(['--world', '--encoder', 'h264_videotoolbox', '--fps', '50'])
         assert (b.encoder, b.fps, b.x264_threads, b.mbit) == ('h264_videotoolbox', 50, 1, 40)
 
@@ -128,15 +129,21 @@ def test_render_rate_stays_at_fps_even_with_a_fresh_pose_every_check():
     assert 50 <= n[0] <= 102, n[0]
 
 
-def test_flv_units_releases_each_picture_without_waiting_for_the_next():
-    import subprocess as sp
-    if FFMPEG is None:
-        pytest.skip('ffmpeg not on PATH')
-    flv = sp.run([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=25', '-frames:v', '3',
-                  '-c:v', 'libx264', '-bf', '0', '-x264-params', 'aud=1', '-f', 'flv', 'pipe:1'],
-                 capture_output=True, check=True).stdout
-    units = ws_mod.FlvUnits().feed(flv)
-    assert len(units) == 3 and all(u.startswith(b'\x00\x00\x00\x01\x09') for u in units)
+def test_source_keeps_capture_times_and_reports_a_stopped_grab():
+    """Contract 15: capture_time(n) for each picture written, error set when the grab ends."""
+    import time
+    src = ws_mod.WorldSource(WorldScreen(), [], 100, lambda: None)
+    src.frame = (bytes(64 * 36 * 3 // 2), 64, 36)
+    sink = type('Sink', (), {'write': lambda self, b: src.stop_ev.set() if src._n >= 3 else None,
+                             'close': lambda self: None})()
+    src._render(sink)
+    assert src._n >= 3 and src.capture_time(0) is not None and src.capture_time(src._n + 5) is None
+    assert src.capture_time(0) <= src.capture_time(1) <= time.perf_counter() * 1e6
+    src.stop_ev.clear()
+    src.grab = SimpleNamespace(stdout=io.BytesIO(b''), stderr=io.BytesIO(b'gone'))
+    src._read()
+    assert src.error == 'the screen grab stopped: gone' and not src.alive
+    assert src.status_line() == 'world: 52 deg, curve 0.10'
 
 
 @need_ffmpeg
@@ -160,12 +167,12 @@ def test_loopback_stream_with_world(tmp_path):
     out = tmp_path / 'world.h264'
     rx = selftest.FakeReceiver(out)
     rx.start()
-    stats = eyepiece_pc.run(argparse.Namespace(
-        host='127.0.0.1', port=rx.port, source='test', display=0, fps=50, mbit=20,
-        keyframe_seconds=1, frames=100, headtrack=False, opentrack_port=0,
-        ffmpeg=None, quiet=True, encoder='libx264', capture=None,
-        blind_seconds=10.0, on_stats=lambda *_: None, on_goggles_log=None,
-        on_picture=lambda *_: None, idle_minutes=0, world_screen=WorldScreen(curve=0.3)))
+    args = eyepiece_pc.parse_args(['--world', '--world-curve', '0.3', '--host', '127.0.0.1', '--port', str(rx.port),
+                                   '--source', 'test', '--fps', '50', '--mbit', '20', '--frames', '100',
+                                   '--encoder', 'libx264', '--opentrack-port', '0', '--quiet'])
+    args.on_stats, args.on_goggles_log, args.on_picture = (lambda *_: None), None, (lambda *_: None)
+    stats = eyepiece_pc.run(args)
+    assert args.plan is None                      # --world keeps its own numbers, no autotune plan
     rx.join(timeout=10)
     pr = selftest.probe(FFMPEG, out)
     assert rx.result['video'] == stats['sent'] >= 95

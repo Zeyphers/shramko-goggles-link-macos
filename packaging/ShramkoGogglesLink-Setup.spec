@@ -34,11 +34,31 @@ with open(VERSION_FILE, 'w', encoding='utf-8') as _f:
 
 hiddenimports = ['_paths', 'goggles_usb', 'deploy_goggles3', 'duml', 'eyepiece_pc', 'ep_protocol', 'annexb',
                  'winpnp', 'winreg', 'deadman', 'update_notice']
+# Imported inside functions (T1/T2): without them the built file says "autotune not available" and the
+# one-copy guard, notices and device profiles depend on PyInstaller's guess. tests/test_spec_hiddenimports.py
+# checks that every in-repo module the launcher can reach is listed here.
+hiddenimports += ['device_profiles', 'instance_guard', 'notices',                    # orchestrator
+                  'autotune', 'gpu_probe', 'settings', 'capture_base', 'capture_win',  # eyepiece-pc (t2-a, t2-b)
+                  'latency', 'health', 'flvdemux',
+                  'latprobe', 'analyze', 'marker', 'clockfit', '_lp_paths',
+                  'fake_receiver']                                                      # tools/latprobe (t2-c, --tune-full)
+# t5-a's 360 player (contract 15): the sender imports vr360.backend; the player and its parts load with --play360
+hiddenimports += ['vr360', 'vr360.backend', 'vr360.player', 'vr360.decode', 'vr360.gl_view', 'vr360.view_math',
+                  'vr360.audio_win', 'vr360.pose_predict']
 hiddenimports += collect_submodules('usb')
+# moderngl picks its GL context backend (glcontext.wgl) by name at run time: collect both packages whole.
+# Build environment: pip install moderngl (brings glcontext); licences in packaging/licenses/ (MIT).
+hiddenimports += collect_submodules('moderngl') + collect_submodules('glcontext')
+# Build check (review t5a-s5 m5): without these the exe would refuse every 360 video; stop the build instead.
+_gl_missing = [n for n in ('moderngl', 'moderngl.mgl', 'glcontext', 'glcontext.wgl') if n not in hiddenimports]
+if _gl_missing:
+    raise SystemExit('build stopped: %s not collected; run "pip install moderngl" in the build Python'
+                     % ', '.join(_gl_missing))
 
 a = Analysis(
     [os.path.join(ROOT, 'shramko_goggles_link.py')],
-    pathex=[os.path.join(ROOT, 'orchestrator'), os.path.join(ROOT, 'eyepiece-pc')],
+    pathex=[os.path.join(ROOT, 'orchestrator'), os.path.join(ROOT, 'eyepiece-pc'),
+            os.path.join(ROOT, 'tools', 'latprobe')],
     binaries=[
         (FFMPEG, '.'),
         (os.path.join(ADB_DIR, 'adb.exe'), '.'),

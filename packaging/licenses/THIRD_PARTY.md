@@ -11,6 +11,8 @@ This project stands on open work of the community. We use and modify it; authors
 | [dji-goggles3-pc-display](https://github.com/suhocki/dji-goggles3-pc-display) | suhocki | MIT | Encoder lessons (macOS Eyepiece sender), reference H.264 settings; no code bundled | - |
 | [dji_protocol](https://github.com/samuelsadok/dji_protocol) | samuelsadok | (no license file upstream) | Documentation of DJI protocols only; no code bundled | - |
 | [ffmpeg](https://ffmpeg.org/) | FFmpeg developers | GPL (build-dependent) | Separate program for screen capture and encoding; not linked into this code | see `packaging/licenses/` |
+| [ModernGL](https://github.com/moderngl/moderngl) | Szabolcs Dombi, Einar Forselv | MIT | Python package bundled in the Windows build: OpenGL view of the 360 player | see `packaging/licenses/moderngl-LICENSE.txt` |
+| [glcontext](https://github.com/moderngl/glcontext) | ModernGL contributors | MIT | Python package bundled in the Windows build: OpenGL context for ModernGL | see `packaging/licenses/glcontext-LICENSE.txt` |
 | [Android Platform-Tools (adb)](https://developer.android.com/tools/releases/platform-tools) | Google | Platform-Tools terms (Apache-2.0 components) | Separate program used to talk to the goggles over USB | see `packaging/licenses/` |
 
 Because this repository includes and modifies GPL-3.0 and AGPL-3.0 software, it is **AGPL-3.0-or-later**. Goggles-side code built from natartos / Eyepiece stays AGPL; toolya attribution is kept per their NOTICE. Ideas adopted from community forks are rewritten and credited with a `Co-authored-by` line in the commit and in [CONTRIBUTORS.md](CONTRIBUTORS.md).

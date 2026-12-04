@@ -40,7 +40,8 @@ _VIDEO = struct.Struct('<QBBBB')         # pts_us, codec, rsv[3]
 _STREAM = struct.Struct('<HHBBH')        # width, height, codec, fps, rsv
 _POSE = struct.Struct('<QfffBBH')        # t_dev_us, yaw, pitch, roll, active, source, rsv
 _FRAME = struct.Struct('<QQQIIII')       # pts, t_recv, t_shown, decode_us, convert_us, queue_depth, dropped
-_INFO = struct.Struct('<IHHBBH')         # version, fb_w, fb_h, decoder, headtrack, rsv
+_PONG = struct.Struct('<QQ')            # t_pc_us (echo of EP_PING), t_dev_us
+_INFO = struct.Struct('<IHHBBH')        # version, fb_w, fb_h, decoder, headtrack, rsv
 
 
 def header(msg_type, length, flags=0):
@@ -99,6 +100,12 @@ def parse_pose(payload):
     t_dev_us, yaw, pitch, roll, active, source, _ = _POSE.unpack(payload)
     return dict(t_dev_us=t_dev_us, yaw=yaw, pitch=pitch, roll=roll,
                 active=active, source=source)
+
+
+def parse_pong(payload):
+    """EP_PONG: the t_pc_us of our EP_PING echoed back and the goggles time t_dev_us."""
+    t_pc_us, t_dev_us = _PONG.unpack_from(payload, 0)
+    return dict(t_pc_us=t_pc_us, t_dev_us=t_dev_us)
 
 
 def parse_frame(payload):

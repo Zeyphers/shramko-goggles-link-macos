@@ -36,7 +36,9 @@ def test_run_marks_progress_around_each_pause_frame(monkeypatch):
     monkeypatch.setattr(eyepiece_pc, 'KeepAwake', Dummy)
     monkeypatch.setattr(eyepiece_pc, 'make_pause_frame', lambda *a, **k: events.append('frame') or b'x')
     monkeypatch.setattr(eyepiece_pc, '_stream', lambda *a, **k: {'done': True})
-    args = types.SimpleNamespace(ffmpeg=None, source='test', display=None, encoder=None, capture=None,
+    # the real autotune (t2-b) would probe this PC's GPUs and read the user's settings.json: keep it out
+    monkeypatch.setattr(eyepiece_pc, 'load_plan', lambda *a, **k: None)
+    args = types.SimpleNamespace(ffmpeg=None, source='test', display=None, encoder=None, capture=None, fps=100,
                                  health_probe=lambda: {}, idle_minutes=5,
                                  on_progress=lambda: events.append('progress'))
     eyepiece_pc._run(args, log=lambda s: None)
