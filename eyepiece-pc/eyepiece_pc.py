@@ -1886,17 +1886,14 @@ def session(args, ffmpeg, capture, encoder, fps):
         if capture == 'ddagrab' and not gpu_path and encoder in (getattr(args, 'gpu_paths', None) or ()):
             args.on_stats('the screen is no longer %dx%d: %s goes on by the copy path (the chain probed for this '
                           'size)' % (WIDTH, HEIGHT, encoder))
-        cmd = encoder_command(ffmpeg, args.source, fps, args.mbit, display, args.keyframe_seconds,
-                              encoder_preset=preset, vbv_frames=vbv_frames,
-                              frames=args.frames, encoder=encoder, capture=capture,
-                              zoom=getattr(args, 'zoom', 1.0),
-                              x264_threads=getattr(args, 'x264_threads', 1),
-                              region=getattr(args, 'region', None), pan_port=pan_port,
-                              gpu_path=gpu_path, native=native,
-                              framing=framing, stamp_epoch=epoch, pipe_input=pipe_input, size_lines=sized)
-        if world and encoder == 'libx264' and getattr(args, 'x264_threads', 1) > 1:
-            cmd[cmd.index('ultrafast')] = 'superfast'   # --world: sliced threads leave time for it (see parse_args)
-        return cmd
+        return encoder_command(ffmpeg, args.source, fps, args.mbit, display, args.keyframe_seconds,
+                               encoder_preset=preset, vbv_frames=vbv_frames,
+                               frames=args.frames, encoder=encoder, capture=capture,
+                               zoom=getattr(args, 'zoom', 1.0),
+                               x264_threads=getattr(args, 'x264_threads', 1),
+                               region=getattr(args, 'region', None), pan_port=pan_port,
+                               gpu_path=gpu_path, native=native,
+                               framing=framing, stamp_epoch=epoch, pipe_input=pipe_input, size_lines=sized)
 
     def start_pipeline(fps):
         """Spawn ffmpeg and its stderr drain, queue and reader; returns (proc, err_tail, fq)."""
@@ -1908,6 +1905,8 @@ def session(args, ffmpeg, capture, encoder, fps):
         nonlocal sized
         sized = sized_ok and sized_cut_applies(args, capture, display, fps)
         cmd = command(fps, player.input_args() if player is not None else ())
+        if world and encoder == 'libx264' and getattr(args, 'x264_threads', 1) > 1:
+            cmd[cmd.index('ultrafast')] = 'superfast'   # --world: sliced threads leave time for it (see parse_args)
         capture_clock = CaptureClock(epoch=epoch if encoder in STAMPED_ENCODERS else None)    # spawn anchor: perf_counter right before ffmpeg starts
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                              stdin=subprocess.PIPE if player is not None else None, creationflags=NO_WINDOW)
